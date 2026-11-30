@@ -51,6 +51,7 @@ pub(crate) enum Identity {
     Ghostty { version: (u32, u32, u32) },
     Kitty { version: (u32, u32, u32) },
     Rex,
+    TermuxLauncher { version: (u32, u32, u32), fast_core: bool },
     Unknown,
 }
 
@@ -64,7 +65,7 @@ impl Identity {
     fn takes_patches(self) -> bool {
         match self {
             Identity::Ghostty { version } => version >= (1, 2, 0),
-            Identity::Kitty { .. } | Identity::Rex => true,
+            Identity::Kitty { .. } | Identity::Rex | Identity::TermuxLauncher { .. } => true,
             Identity::Unknown => false,
         }
     }
@@ -93,7 +94,7 @@ impl Identity {
     }
 
     pub(super) fn deletes_before_replace(self) -> bool {
-        matches!(self, Identity::Ghostty { .. })
+        matches!(self, Identity::Ghostty { .. } | Identity::TermuxLauncher { fast_core: true, .. })
     }
 
     pub(super) fn transient_images(self) -> bool {
@@ -264,7 +265,7 @@ pub(super) fn parse_xtversion(buf: &[u8]) -> Option<Identity> {
     let text = String::from_utf8_lossy(&rest[..end]);
     let name: String = text
         .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
+        .take_while(|c| c.is_ascii_alphabetic() || *c == '-')
         .collect::<String>()
         .to_ascii_lowercase();
     let version = parse_version(&text[name.len()..]);
@@ -272,6 +273,7 @@ pub(super) fn parse_xtversion(buf: &[u8]) -> Option<Identity> {
         "ghostty" => Identity::Ghostty { version },
         "kitty" => Identity::Kitty { version },
         "rex" => Identity::Rex,
+        "termux-launcher" => Identity::TermuxLauncher { version, fast_core: text.contains("libghostty-vt") },
         _ => Identity::Unknown,
     })
 }
@@ -290,6 +292,15 @@ fn parse_version(text: &str) -> (u32, u32, u32) {
     )
 }
 
+// The environment cannot say which engine answers, so it assumes the one that needs the extra delete.
+fn launcher_from_env(env: &dyn Vars) -> Option<Identity> {
+    if env.var("TERM_PROGRAM").as_deref() != Some("termux-launcher") {
+        return None;
+    }
+    let version = env.var("TERM_PROGRAM_VERSION").map(|v| parse_version(&v)).unwrap_or((0, 0, 0));
+    Some(Identity::TermuxLauncher { version, fast_core: true })
+}
+
 impl Kitty {
     pub(super) fn probe_identity(&mut self, tty: &mut dyn Tty, env: &dyn Vars) -> io::Result<Identity> {
         if self.wrapper.relayed() {
@@ -305,7 +316,11 @@ impl Kitty {
         self.io.out().write_all(b"\x1b[>0q")?;
         self.io.out().flush()?;
         let wait = if self.relayed_replies { crate::RELAYED_PROBE_TIMEOUT_MS } else { IDENTITY_PROBE_TIMEOUT_MS };
-        Ok(ask(tty, wait, true, find_xtversion)?.unwrap_or(Identity::Unknown))
+        let answered = ask(tty, wait, true, find_xtversion)?.unwrap_or(Identity::Unknown);
+        Ok(match answered {
+            Identity::Unknown => launcher_from_env(env).unwrap_or(Identity::Unknown),
+            known => known,
+        })
     }
 
     fn probe_frame_edits(&mut self, tty: &mut dyn Tty) -> io::Result<bool> {
@@ -463,6 +478,61 @@ mod tests {
             Some(Identity::Unknown)
         );
         assert_eq!(parse_xtversion(b"\x1bP>|ghostty 1.3"), None, "reply mid-arrival");
+    }
+
+    #[test]
+    fn xtversion_reads_the_launcher_name_whole_and_tells_its_engines_apart() {
+        assert_eq!(
+            parse_xtversion(b"\x1bP>|termux-launcher(2.0.1)\x1b\\"),
+            Some(Identity::TermuxLauncher { version: (2, 0, 1), fast_core: false })
+        );
+        assert_eq!(
+            parse_xtversion(b"\x1bP>|termux-launcher (libghostty-vt 1.0)\x1b\\"),
+            Some(Identity::TermuxLauncher { version: (1, 0, 0), fast_core: true })
+        );
+        assert_eq!(
+            parse_xtversion(b"\x1bP>|termux-launcher(2.0.1) (libghostty-vt 1.0)\x1b\\"),
+            Some(Identity::TermuxLauncher { version: (2, 0, 1), fast_core: true })
+        );
+        assert_eq!(parse_xtversion(b"\x1bP>|termux 0.118\x1b\\"), Some(Identity::Unknown));
+    }
+
+    struct Env(Vec<(&'static str, &'static str)>);
+
+    impl Vars for Env {
+        fn var(&self, key: &str) -> Option<String> {
+            self.0.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn term_program_names_the_launcher_on_the_engine_that_deletes_first() {
+        let env = Env(vec![("TERM_PROGRAM", "termux-launcher"), ("TERM_PROGRAM_VERSION", "2.0.1")]);
+        assert_eq!(launcher_from_env(&env), Some(Identity::TermuxLauncher { version: (2, 0, 1), fast_core: true }));
+        assert_eq!(launcher_from_env(&Env(vec![("TERM_PROGRAM", "ghostty")])), None);
+        assert_eq!(launcher_from_env(&Env(vec![])), None);
+    }
+
+    #[test]
+    fn the_launcher_takes_patches_on_both_engines_and_deletes_first_only_on_the_fast_one() {
+        let standard = Identity::TermuxLauncher { version: (2, 0, 1), fast_core: false };
+        let fast = Identity::TermuxLauncher { version: (2, 0, 1), fast_core: true };
+        for identity in [standard, fast] {
+            assert!(identity.takes_patches());
+            assert!(identity.animates_frames());
+            assert!(!identity.transient_images());
+            let local = |forced, transport| select(forced, false, transport, identity, true, false);
+            assert_eq!(local(None, FrameTransport::File), Presenter::Patched);
+            assert_eq!(local(None, FrameTransport::Shared), Presenter::Patched);
+            assert_eq!(local(None, FrameTransport::Inline), Presenter::Full);
+            assert_eq!(local(Some("full"), FrameTransport::File), Presenter::Full);
+            assert_eq!(local(Some("patched"), FrameTransport::Inline), Presenter::Patched);
+            assert_eq!(local(Some("animation"), FrameTransport::File), Presenter::Animation);
+            assert_eq!(select(None, false, FrameTransport::Inline, identity, true, true), Presenter::Patched);
+            assert_eq!(select(None, true, FrameTransport::File, identity, true, false), Presenter::Full);
+        }
+        assert!(!standard.deletes_before_replace());
+        assert!(fast.deletes_before_replace());
     }
 
     #[test]
