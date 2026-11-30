@@ -65,7 +65,11 @@ impl Identity {
     fn takes_patches(self) -> bool {
         match self {
             Identity::Ghostty { version } => version >= (1, 2, 0),
-            Identity::Kitty { .. } | Identity::Rex | Identity::TermuxLauncher { .. } => true,
+            Identity::Kitty { .. } | Identity::Rex => true,
+            // Measured on a phone (2026-11-30): the launcher's Fast engine composites patches in
+            // its ghostty core and draws a sixth of the work of whole frames; its Standard engine
+            // draws every overlaid patch as its own placement, which costs more than whole frames.
+            Identity::TermuxLauncher { fast_core, .. } => fast_core,
             Identity::Unknown => false,
         }
     }
@@ -514,23 +518,27 @@ mod tests {
     }
 
     #[test]
-    fn the_launcher_takes_patches_on_both_engines_and_deletes_first_only_on_the_fast_one() {
+    fn the_launcher_takes_patches_only_on_its_fast_engine() {
         let standard = Identity::TermuxLauncher { version: (2, 0, 1), fast_core: false };
         let fast = Identity::TermuxLauncher { version: (2, 0, 1), fast_core: true };
         for identity in [standard, fast] {
-            assert!(identity.takes_patches());
             assert!(identity.animates_frames());
             assert!(!identity.transient_images());
             let local = |forced, transport| select(forced, false, transport, identity, true, false);
-            assert_eq!(local(None, FrameTransport::File), Presenter::Patched);
-            assert_eq!(local(None, FrameTransport::Shared), Presenter::Patched);
             assert_eq!(local(None, FrameTransport::Inline), Presenter::Full);
             assert_eq!(local(Some("full"), FrameTransport::File), Presenter::Full);
             assert_eq!(local(Some("patched"), FrameTransport::Inline), Presenter::Patched);
             assert_eq!(local(Some("animation"), FrameTransport::File), Presenter::Animation);
-            assert_eq!(select(None, false, FrameTransport::Inline, identity, true, true), Presenter::Patched);
             assert_eq!(select(None, true, FrameTransport::File, identity, true, false), Presenter::Full);
         }
+        assert!(fast.takes_patches());
+        assert_eq!(select(None, false, FrameTransport::File, fast, true, false), Presenter::Patched);
+        assert_eq!(select(None, false, FrameTransport::Shared, fast, true, false), Presenter::Patched);
+        assert_eq!(select(None, false, FrameTransport::Inline, fast, true, true), Presenter::Patched);
+        assert!(!standard.takes_patches());
+        assert_eq!(select(None, false, FrameTransport::File, standard, true, false), Presenter::Full);
+        assert_eq!(select(None, false, FrameTransport::Shared, standard, true, false), Presenter::Full);
+        assert_eq!(select(None, false, FrameTransport::Inline, standard, true, true), Presenter::Full);
         assert!(!standard.deletes_before_replace());
         assert!(fast.deletes_before_replace());
     }
