@@ -8,7 +8,7 @@ import { AUTO, DISPLAY_FPS, UNCAPPED } from "./render";
 import { SEARCH_ENGINES, SUGGESTIONS_OFF } from "./search";
 import { SITE_MODES } from "./site";
 
-export type SettingGroup = "general" | "advanced";
+export type SettingGroup = "general" | "appearance" | "advanced";
 
 export interface SettingChoice {
   value: string;
@@ -24,6 +24,7 @@ interface SettingDef<S extends z.ZodType> {
   default: z.infer<S>;
   choices?: SettingChoice[];
   inverted?: boolean;
+  unit?: string;
 }
 
 function setting<S extends z.ZodType>(def: SettingDef<S>): SettingDef<S> {
@@ -104,6 +105,46 @@ export const SETTINGS = {
     default: "off",
     choices: onOff,
   }),
+  "tabs.scroll": setting({
+    group: "appearance",
+    label: "Scrollable tabs",
+    hint: "When tabs don't fit inside tab bar, scroll the tab bar sideways instead of shrinking tabs down to their icons",
+    schema: z.enum(["on", "off"]),
+    default: "off",
+    choices: onOff,
+  }),
+  "agent.glow": setting({
+    group: "appearance",
+    label: "Show glow when agent using browser",
+    hint: "When an agent is controlling the browser, show a blue glow around it (automatically hides after 10s of inactivity)",
+    schema: z.enum(["on", "off"]),
+    default: "on",
+    choices: onOff,
+  }),
+  "window.padding": setting({
+    group: "appearance",
+    label: "Padding around browser tab",
+    hint: "Add padding around browser tab",
+    schema: z.enum(["on", "off"]),
+    default: "on",
+    choices: onOff,
+  }),
+  "window.border": setting({
+    group: "appearance",
+    label: "Border around browser tab",
+    hint: "Draw a border around the sides of the browser tab",
+    schema: z.enum(["on", "off"]),
+    default: "on",
+    choices: onOff,
+  }),
+  "window.rounded": setting({
+    group: "appearance",
+    label: "Rounded Browser tab",
+    hint: "Round the corners of the browser tab",
+    schema: z.enum(["on", "off"]),
+    default: "on",
+    choices: onOff,
+  }),
   "render.fps": setting({
     group: "advanced",
     label: "Frame rate",
@@ -115,6 +156,7 @@ export const SETTINGS = {
         "expected display, uncapped, or a number of frames per second",
       ),
     default: DISPLAY_FPS,
+    unit: "fps",
     choices: [
       plain(DISPLAY_FPS, "Display"),
       plain("30"),
@@ -156,6 +198,20 @@ export const SETTINGS = {
     default: AUTO,
     choices: [plain(AUTO, "Automatic"), plain("on", "Yes"), plain("off", "No")],
   }),
+  "render.imageRate": setting({
+    group: "advanced",
+    label: "Max image transfer speed (MB/s)",
+    hint: "How much image data per second is sent to the terminal",
+    schema: z.coerce
+      .string()
+      .refine(
+        (value) => value === AUTO || (Number.isFinite(Number(value)) && Number(value) > 0),
+        "auto or number of megabytes per second",
+      ),
+    default: AUTO,
+    unit: "MB/s",
+    choices: [plain(AUTO, "Automatic")],
+  }),
   "render.frameEvents": setting({
     group: "advanced",
     label: "Display debug actions",
@@ -176,6 +232,14 @@ export const SETTINGS = {
     group: "advanced",
     label: "Enable logging",
     hint: `Write internal logs to ${ENGINE_LOG_FILE_SHORT}`,
+    schema: z.enum(["on", "off"]),
+    default: "off",
+    choices: onOff,
+  }),
+  "debug.developerMode": setting({
+    group: "advanced",
+    label: "Developer mode",
+    hint: "Show developer commands in the command palette",
     schema: z.enum(["on", "off"]),
     default: "off",
     choices: onOff,

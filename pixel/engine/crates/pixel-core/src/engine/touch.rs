@@ -124,8 +124,8 @@ impl Engine {
                         kind,
                         button: MouseButton::Left,
                         mods: Mods::default(),
-                        x: touch.x,
-                        y: touch.y,
+                        x: touch.x as i32,
+                        y: touch.y as i32,
                     },
                     out,
                 )?;

@@ -5,6 +5,7 @@ import type { WebViewState } from "@zenbu-labs/pixel";
 import { Icon } from "./icons";
 import type { IconName } from "./icons";
 import { ClearDataDialog } from "./clear-data-dialog";
+import { ImportDialog } from "./import-dialog";
 import { PageContextMenu } from "./context-menu";
 import { MarkupCanvas } from "./markup-canvas";
 import { NewTabCard, PaletteCard, UrlCard } from "./modals";
@@ -28,6 +29,7 @@ import type {
   ChromeLayout,
   ClearDataView,
   DownloadView,
+  ImportView,
   NewTabView,
   DevtoolsView,
   PageMenuView,
@@ -46,6 +48,8 @@ export function Chrome({
   layout,
   colors,
   findOpen,
+  agentGlow,
+  tabScroll,
   palette,
   tabs,
   newTab,
@@ -57,6 +61,7 @@ export function Chrome({
   permissionPrompt,
   settings,
   clearData,
+  browserImport,
   dividerEngaged,
   record,
   recordSurface,
@@ -73,6 +78,8 @@ export function Chrome({
   layout: ChromeLayout;
   colors: EngineInfo["colors"];
   findOpen: boolean;
+  agentGlow: boolean;
+  tabScroll: boolean;
   palette: PaletteView | null;
   tabs: TabRow[];
   newTab: NewTabView | null;
@@ -84,6 +91,7 @@ export function Chrome({
   permissionPrompt: PermissionPromptView | null;
   settings: SettingsView | null;
   clearData: ClearDataView | null;
+  browserImport: ImportView | null;
   dividerEngaged: boolean;
   record: RecordView | null;
   recordSurface: Surface | null;
@@ -122,6 +130,7 @@ export function Chrome({
             layout={layout}
             theme={theme}
             tabs={tabs}
+            tabScroll={tabScroll}
             record={record}
             profiling={profiling}
             grabActive={grabActive}
@@ -136,7 +145,7 @@ export function Chrome({
         agentActive={agentActive}
         coveredByReview={record?.canvas != null}
       />
-      {agentActive && <AgentGlow layout={layout} theme={theme} intensity={glowPulse} />}
+      {agentActive && agentGlow && <AgentGlow layout={layout} theme={theme} intensity={glowPulse} />}
       {layout.devtools && devtools && (
         <DevtoolsPane
           layout={layout}
@@ -207,6 +216,7 @@ export function Chrome({
         <SettingsCard view={settings} actions={actions.settings} layout={layout} theme={theme} />
       )}
       {clearData && <ClearDataDialog view={clearData} actions={actions} layout={layout} theme={theme} />}
+      {browserImport && <ImportDialog view={browserImport} actions={actions} layout={layout} theme={theme} />}
     </Box>
   );
 }
@@ -285,6 +295,7 @@ function Toolbar({
   layout,
   theme,
   tabs,
+  tabScroll,
   record,
   profiling,
   grabActive,
@@ -295,6 +306,7 @@ function Toolbar({
   layout: ChromeLayout;
   theme: Theme;
   tabs: TabRow[];
+  tabScroll: boolean;
   record: RecordView | null;
   profiling: boolean;
   grabActive: boolean;
@@ -354,6 +366,7 @@ function Toolbar({
         width={stripWidth}
         url={state.url}
         theme={theme}
+        scroll={tabScroll}
       />
       <ToolbarButton
         icon="select"

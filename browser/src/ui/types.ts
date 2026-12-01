@@ -13,6 +13,7 @@ import type {
   ZoomDirection,
 } from "@zenbu-labs/pixel";
 import type { RecordActions } from "../record/types";
+import type { ImportFailure } from "../import";
 import type { BrowsingDataKind } from "../session/browsing-data";
 import type { IconName } from "./icons";
 
@@ -44,11 +45,14 @@ export type NewTabSuggestion =
 export interface NewTabView {
   suggestions: NewTabSuggestion[];
   index: number;
+  noTabs: boolean;
 }
 
 export interface TabRow {
   id: number;
   title: string;
+  renamed: boolean;
+  renaming: boolean;
   favicon: string | null;
   active: boolean;
   agentControlled: boolean;
@@ -75,10 +79,19 @@ export interface ClearDataView {
   clearing: boolean;
 }
 
+export interface ImportView {
+  browsers: SettingChoiceView[];
+  browser: string | null;
+  profiles: SettingChoiceView[];
+  profile: string | null;
+  importing: boolean;
+  failure: { kind: ImportFailure | "unknown"; detail: string } | null;
+}
+
 export interface PageMenuView {
   x: number;
   y: number;
-  zoomPercent?: number;
+  zoom?: { percent: number; shortcut: string };
   items: PageMenuItem[];
 }
 
@@ -111,7 +124,7 @@ export type SettingRow = {
 } & (
   | { kind: "string"; value: string }
   | { kind: "toggle"; value: string; inverted: boolean }
-  | { kind: "choice"; value: string; choices: SettingChoiceView[]; custom: boolean }
+  | { kind: "choice"; value: string; choices: SettingChoiceView[]; custom: boolean; unit: string | null }
 );
 
 export interface SettingsView {
@@ -161,9 +174,12 @@ export interface ChromeActions {
   paletteClose(): void;
   tabSwitch(id: number): void;
   tabClose(id: number): void;
+  tabMove(id: number, index: number): void;
   tabNew(): void;
   tabMenu(): void;
   tabMute(id: number): void;
+  tabContextMenu(id: number, x: number, y: number): void;
+  tabRenameSubmit(id: number, title: string): void;
   grab(): void;
   newTabQuery(text: string): void;
   newTabSubmit(text: string): void;
@@ -180,6 +196,11 @@ export interface ChromeActions {
   clearDataToggle(kind: BrowsingDataKind): void;
   clearDataConfirm(): void;
   clearDataCancel(): void;
+  importPickBrowser(id: string): void;
+  importPickProfile(id: string): void;
+  importConfirm(): void;
+  importCancel(): void;
+  importOpenPrivacySettings(): void;
   settings: SettingsActions;
   profileStop(): void;
   record: RecordActions;
@@ -201,6 +222,7 @@ export interface ChromeLayout {
   } | null;
   rem: number;
   frame: number;
+  stroke: number;
   radius: number;
 }
 

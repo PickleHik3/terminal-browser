@@ -12,7 +12,7 @@ import {
   MarkRef,
   reconciler,
 } from "./reconciler-config";
-import type { PasteSource, PastedImage, SelectionPart, TouchEvent, TouchPoint } from "./reconciler-config";
+import type { InputLine, PasteSource, PastedImage, SelectionPart, TouchEvent, TouchPoint } from "./reconciler-config";
 import type { FontFace } from "./styles";
 import { createNativeEngine } from "./native";
 import type { EngineInfo, HostOptions, NativeEngine, TerminalColors, TerminalStream } from "./native";
@@ -79,15 +79,18 @@ export type {
   CaretInfo,
   CaretShape,
   ChangeInfo,
+  InputLine,
   ChangeSource,
   ImageProps,
   ImageAdvancedProps,
   MarkedTextProps,
   ClickEvent,
+  ContextMenuEvent,
   ContainerSelection,
   DragEvent,
   EventMods,
   MouseMoveEvent,
+  ScrollAxis,
   ScrollEvent,
   SelectionPart,
   WheelEvent,
@@ -220,6 +223,7 @@ export interface RenderSettings {
   highlightTransmits?: boolean;
   frameEvents?: boolean;
   tiles?: "auto" | "on" | "off";
+  imageRate?: "auto" | number;
 }
 
 export interface PixelRoot {
@@ -278,6 +282,8 @@ interface EngineEventJson {
   mods?: KeyMods;
   offset?: number | null;
   max?: number;
+  offsetX?: number;
+  maxX?: number;
   stuck?: boolean;
   width?: number;
   height?: number;
@@ -295,6 +301,7 @@ interface EngineEventJson {
   id?: number;
   cursor?: number;
   caret?: { x: number; y: number; w: number; h: number };
+  lines?: InputLine[];
   source?: string;
   request?: number;
   applyMs?: number;
@@ -458,6 +465,11 @@ export function createEngineRoot(options: EngineRootOptions, platform: RootPlatf
         });
         break;
       }
+      case "lines": {
+        const props = bridge.propsById[view]?.get(event.node!);
+        props?.onLines?.(event.lines ?? []);
+        break;
+      }
       case "submit": {
         const props = bridge.propsById[view]?.get(event.node!);
         props?.onSubmit?.(event.text!, (event.marks as MarkRef[] | undefined) ?? []);
@@ -496,7 +508,7 @@ export function createEngineRoot(options: EngineRootOptions, platform: RootPlatf
       }
       case "scroll": {
         const props = bridge.propsById[view]?.get(event.node!);
-        props?.onScroll?.({ offset: event.offset!, max: event.max! });
+        props?.onScroll?.({ offset: event.offset!, max: event.max!, offsetX: event.offsetX!, maxX: event.maxX! });
         break;
       }
       case "stick": {
@@ -613,11 +625,12 @@ export function createEngineRoot(options: EngineRootOptions, platform: RootPlatf
         }
         break;
       }
-      case "rightClick":
-        if (view === APP_VIEW) {
-          options.onRightClick?.({ x: event.x!, y: event.y! });
-        }
+      case "rightClick": {
+        const props = event.node == null ? undefined : bridge.propsById[view]?.get(event.node);
+        if (props?.onContextMenu) props.onContextMenu({ x: event.x!, y: event.y! });
+        else if (view === APP_VIEW) options.onRightClick?.({ x: event.x!, y: event.y! });
         break;
+      }
       case "paste":
         if (view === APP_VIEW) options.onPaste?.(event.text!);
         break;
@@ -844,12 +857,18 @@ export function createEngineRoot(options: EngineRootOptions, platform: RootPlatf
         highlightTransmits: settings.highlightTransmits ?? s.highlightTransmits,
       }));
       bridge.push(APP_VIEW, { op: "setRender", maxFps: settings.maxFps });
-      if (settings.highlightTransmits !== undefined || settings.frameEvents !== undefined || settings.tiles !== undefined) {
+      if (
+        settings.highlightTransmits !== undefined ||
+        settings.frameEvents !== undefined ||
+        settings.tiles !== undefined ||
+        settings.imageRate !== undefined
+      ) {
         bridge.push(APP_VIEW, {
           op: "presenter",
           highlightTransmits: settings.highlightTransmits,
           frameEvents: settings.frameEvents,
           tiles: settings.tiles,
+          imageRate: settings.imageRate,
         });
       }
       bridge.flush();

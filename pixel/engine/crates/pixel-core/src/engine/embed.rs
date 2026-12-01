@@ -112,6 +112,10 @@ impl Engine {
         if self.drag.is_some() {
             return false;
         }
+        let (mouse, point) = match mouse.kind {
+            MouseKind::Cancel => (Mouse { kind: MouseKind::Up, x: -1, y: -1, ..mouse }, (-1.0, -1.0)),
+            _ => (mouse, point),
+        };
         let target = match mouse.kind {
             MouseKind::Down => {
                 let view = self.comp.view_at(point.0);
@@ -130,6 +134,7 @@ impl Engine {
                 None => {
                     let view = self.comp.view_at(point.0);
                     let local = self.comp.to_local(view, point);
+                    self.track_bar_hover(view, local);
                     self.track_hover(view, local);
                     self.update_hover_target(view, local, out);
                     let Some(node) = self.comp.views[view].tree.hit_pointer(local.0, local.1)

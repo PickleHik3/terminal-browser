@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 
 use pixel_core::{
-    Align, Border, BorderSide, Color, Dimension, Edges, Engine, FlexDirection, Gutter,
+    Align, Axis, Border, BorderSide, Color, Dimension, Edges, Engine, FlexDirection, Gutter,
     HighlightArea, ImageProps, InputProps, Inset, InsetValue, Justify, LineCap, LineJoin,
     Layout, LinearGradient, NodeId, Paint,
     Overflow, Position, Props, ScrollAnchor, ScrollbarStyle, SelectionMode, ShapeProps, ShapeStroke,
@@ -108,12 +108,16 @@ enum Op {
         smooth: bool,
         #[serde(default)]
         reveal: bool,
+        #[serde(default)]
+        axis: AxisDto,
     },
     ScrollBy {
         id: u32,
         delta: f32,
         #[serde(default)]
         reveal: bool,
+        #[serde(default)]
+        axis: AxisDto,
     },
     SetClearColor {
         color: Color,
@@ -301,6 +305,7 @@ struct PropsDto {
     touch_events: bool,
     hover_events: bool,
     outside_click_events: bool,
+    context_menu_events: bool,
     drag_events: bool,
     selection_events: bool,
     move_events: bool,
@@ -394,6 +399,7 @@ struct InputDto {
     selection_color: Option<Color>,
     auto_focus: bool,
     submit: bool,
+    lines: bool,
     gutter: Option<GutterDto>,
     active_line: Option<Color>,
 }
@@ -599,6 +605,7 @@ struct StyleDto {
     position: Option<String>,
     inset: Option<InsetDto>,
     overflow: Option<String>,
+    overflow_x: Option<String>,
     layout: Option<String>,
     scroll_anchor: Option<String>,
     justify_content: Option<String>,
@@ -664,6 +671,31 @@ fn edges(dto: Option<EdgesDto>) -> Edges {
     }
 }
 
+fn overflow(value: Option<&str>) -> Overflow {
+    match value {
+        Some("hidden") => Overflow::Hidden,
+        Some("scroll") => Overflow::Scroll,
+        _ => Overflow::Visible,
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AxisDto {
+    X,
+    #[default]
+    Y,
+}
+
+impl From<AxisDto> for Axis {
+    fn from(axis: AxisDto) -> Self {
+        match axis {
+            AxisDto::X => Axis::X,
+            AxisDto::Y => Axis::Y,
+        }
+    }
+}
+
 impl StyleDto {
     fn into_style(self, rem: f32, fonts: &mut pixel_core::fonts::FontRegistry) -> Style {
         Style {
@@ -694,11 +726,8 @@ impl StyleDto {
                 right: inset_value(i.right),
                 bottom: inset_value(i.bottom),
             }),
-            overflow: match self.overflow.as_deref() {
-                Some("hidden") => Overflow::Hidden,
-                Some("scroll") => Overflow::Scroll,
-                _ => Overflow::Visible,
-            },
+            overflow: overflow(self.overflow.as_deref()),
+            overflow_x: overflow(self.overflow_x.as_deref()),
             layout: match self.layout.as_deref() {
                 Some("list") => Layout::List,
                 _ => Layout::Flex,
@@ -773,6 +802,7 @@ impl PropsDto {
                     selection_color: i.selection_color.unwrap_or(defaults.selection_color),
                     auto_focus: i.auto_focus,
                     submit: i.submit,
+                    lines: i.lines,
                     gutter: i.gutter.map(|g| Gutter {
                         color: g.color,
                         active_color: g.active_color,
@@ -802,6 +832,7 @@ impl PropsDto {
             touch_events: self.touch_events,
             hover_events: self.hover_events,
             outside_click_events: self.outside_click_events,
+            context_menu_events: self.context_menu_events,
             drag_events: self.drag_events,
             selection_events: self.selection_events,
             move_events: self.move_events,
@@ -940,14 +971,14 @@ fn apply_op(
                 engine.blur(view, node);
             }
         }
-        Op::ScrollTo { id, offset, smooth, reveal } => {
+        Op::ScrollTo { id, offset, smooth, reveal, axis } => {
             if let Some(node) = map.live(tree, id) {
-                engine.scroll_to(view, node, offset, smooth, reveal);
+                engine.scroll_to(view, node, axis.into(), offset, smooth, reveal);
             }
         }
-        Op::ScrollBy { id, delta, reveal } => {
+        Op::ScrollBy { id, delta, reveal, axis } => {
             if let Some(node) = map.live(tree, id) {
-                engine.scroll_by(view, node, delta, reveal);
+                engine.scroll_by(view, node, axis.into(), delta, reveal);
             }
         }
         Op::ScrollIntoView { id, smooth, reveal } => {
@@ -1101,11 +1132,18 @@ fn layout_json(engine: &Engine, ids: &IdMap, view: usize, only: Option<&[u32]>) 
                 "vw": visible.w,
                 "vh": visible.h,
             });
-            if let Some(state) = tree.scroll_state(id) {
-                let max = tree.scroll_max(id);
+            if let Some(state) = tree.scroll_state(id, Axis::Y) {
+                let max = tree.scroll_max(id, Axis::Y);
                 if max > 0.0 {
                     node["scroll"] = json!(state.position);
                     node["scrollMax"] = json!(max);
+                }
+            }
+            if let Some(state) = tree.scroll_state(id, Axis::X) {
+                let max = tree.scroll_max(id, Axis::X);
+                if max > 0.0 {
+                    node["scrollX"] = json!(state.position);
+                    node["scrollMaxX"] = json!(max);
                 }
             }
             if let Some(text) = tree.text_of(id) {
