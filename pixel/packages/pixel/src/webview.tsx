@@ -148,6 +148,7 @@ export const WebView = forwardRef<WebViewHandle, WebViewProps>(function WebView(
   const propsRef = useRef(props);
   propsRef.current = props;
   const dragging = useRef(false);
+  const focusLostToHide = useRef(false);
   const lastDragResize = useRef(0);
   const pendingInspect = useRef<{ x: number; y: number } | null>(null);
   const frameListeners = useRef(new Set<() => void>());
@@ -330,7 +331,15 @@ export const WebView = forwardRef<WebViewHandle, WebViewProps>(function WebView(
   const collapsed = rect != null && (rect.width <= 0 || rect.height <= 0);
   useEffect(() => {
     hostRef.current?.setVisible(!hidden && !collapsed);
-    if ((hidden || collapsed) && registry.focused === entry) registry.blur(entry);
+    if (hidden || collapsed) {
+      if (registry.focused === entry) {
+        registry.blur(entry);
+        focusLostToHide.current = true;
+      }
+    } else if (focusLostToHide.current) {
+      focusLostToHide.current = false;
+      if (registry.focused === null) registry.focus(entry);
+    }
   }, [hidden, collapsed]);
 
   useEffect(() => {
