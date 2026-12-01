@@ -91,7 +91,7 @@ function launcherApi(dir: string, timeout: number) {
     return { base, token };
   }
 
-  return function call(method: "GET" | "POST", route: string, body?: Body): Promise<Body> {
+  return function call(method: "GET" | "POST", route: string, body?: Body, anyBody = false): Promise<Body> {
     const { base, token } = connection();
     const url = new URL(route, base);
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
@@ -115,10 +115,10 @@ function launcherApi(dir: string, timeout: number) {
             const status = response.statusCode ?? 0;
             if (status >= 400 || (isRecord(parsed) && parsed.ok === false)) {
               reject(new Error(refusal(status, parsed)));
-            } else if (!isRecord(parsed)) {
+            } else if (!isRecord(parsed) && !anyBody) {
               reject(new Error(`the launcher answered ${method} ${route} with something that is not json`));
             } else {
-              resolve(parsed);
+              resolve(isRecord(parsed) ? parsed : {});
             }
           });
         },
@@ -350,7 +350,7 @@ export function launcherTerminal({
     async setTextFieldFocus(pane, focused) {
       if (!textFieldRoute) return;
       try {
-        await call("POST", `/v1/panes/${encodeURIComponent(pane)}/text-field`, { focused });
+        await call("POST", `/v1/panes/${encodeURIComponent(pane)}/text-field`, { focused }, true);
       } catch {
         textFieldRoute = false;
       }

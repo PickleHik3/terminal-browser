@@ -255,3 +255,21 @@ test("a launcher that cannot be reached shuts the text-field route off too", asy
   await terminal.setTextFieldFocus("p1", true);
   await terminal.setTextFieldFocus("p1", false);
 });
+
+test("any 2xx answer to the text-field route counts, even with an empty body", async (t) => {
+  const requests = [];
+  const server = http.createServer((request, response) => {
+    requests.push(request.url);
+    response.writeHead(204);
+    response.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tb-launcher-")), ".launcherctl");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "endpoint"), `http://127.0.0.1:${server.address().port}\n`);
+  const terminal = launcherTerminal({ dir, env: {} });
+  await terminal.setTextFieldFocus("p1", true);
+  await terminal.setTextFieldFocus("p1", false);
+  assert.equal(requests.length, 2);
+});
