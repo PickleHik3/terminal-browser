@@ -28,6 +28,7 @@ export interface RegistryHooks {
 export class ViewRegistry {
   readonly views = new Set<ViewEntry>();
   focused: ViewEntry | null = null;
+  terminalFocused = true;
   readonly resizeListeners = new Set<() => void>();
   readonly rectWatchers = new Set<() => number | undefined>();
 
@@ -168,6 +169,7 @@ export class ViewRegistry {
   }
 
   handleTerminalFocus(focused: boolean) {
+    this.terminalFocused = focused;
     this.setActive(this.focused, focused);
   }
 

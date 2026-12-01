@@ -137,6 +137,7 @@ export class PageHost {
   }
   devtools: DevtoolsWindow | null = null;
   devtoolsFocused = false;
+  private devtoolsFocusLost = false;
   onDevtoolsChange: (() => void) | null = null;
   onDevtoolsAction: ((action: DevtoolsAction) => void) | null = null;
   onContextMenu: ((params: Electron.ContextMenuParams) => void) | null = null;
@@ -435,6 +436,7 @@ export class PageHost {
 
   focusContent(): Promise<void> | undefined {
     if (this.stopped) return;
+    this.devtoolsFocusLost = false;
     this.blurDevtools();
     if (this.contentFocused) return;
     this.window.focus();
@@ -471,6 +473,7 @@ export class PageHost {
   }
 
   focusDevtools() {
+    this.devtoolsFocusLost = false;
     if (this.devtoolsFocused || !this.devtools) return;
     this.blurContent();
     this.devtoolsFocused = true;
@@ -543,10 +546,15 @@ export class PageHost {
   }
 
   setActive(active: boolean) {
-    if (!active) {
-      this.blurContent();
-      this.input.releaseModifiers();
+    if (active) {
+      if (this.devtoolsFocusLost && this.devtools) this.focusDevtools();
+      else this.focusContent();
+      return;
     }
+    if (this.devtoolsFocused) this.devtoolsFocusLost = true;
+    this.blurDevtools();
+    this.blurContent();
+    this.input.releaseModifiers();
   }
 
   stop() {
