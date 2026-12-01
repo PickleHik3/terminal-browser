@@ -16,9 +16,43 @@ export interface TerminalTheme {
 export const THEME_CHANNEL = "pixel:theme";
 export const THEME_REQUEST_CHANNEL = "pixel:theme-request";
 export const QUIT_CHANNEL = "pixel:quit";
+export const TEXT_FIELD_CHANNEL = "pixel:text-field";
 
 // library into an app keeps working.
-const API_PRELOAD_SOURCE = `if (process.isMainFrame) {
+const API_PRELOAD_SOURCE = `{
+  const { ipcRenderer } = require("electron");
+  const TEXT_TYPES = new Set(["", "text", "search", "url", "tel", "email", "password", "number"]);
+  const focusedElement = () => {
+    let element = document.activeElement;
+    while (element && element.shadowRoot && element.shadowRoot.activeElement) element = element.shadowRoot.activeElement;
+    return element;
+  };
+  const takesText = (element) => {
+    if (!element) return false;
+    if (element instanceof HTMLTextAreaElement) return !element.readOnly && !element.disabled;
+    if (element instanceof HTMLInputElement) return TEXT_TYPES.has(element.type) && !element.readOnly && !element.disabled;
+    return element.isContentEditable === true;
+  };
+  let reported = false;
+  let pending = false;
+  const report = (value) => {
+    if (value === reported) return;
+    reported = value;
+    ipcRenderer.send("pixel:text-field", value);
+  };
+  const check = () => {
+    if (pending) return;
+    pending = true;
+    setTimeout(() => {
+      pending = false;
+      report(takesText(focusedElement()));
+    }, 0);
+  };
+  window.addEventListener("focusin", check, true);
+  window.addEventListener("focusout", check, true);
+  window.addEventListener("pagehide", () => report(false), true);
+}
+if (process.isMainFrame) {
   const { ipcRenderer } = require("electron");
   let current = null;
   const subscribers = new Set();
@@ -93,6 +127,16 @@ function onThemeRequest(event: IpcMainEvent) {
   if (payload) event.sender.send(THEME_CHANNEL, payload);
 }
 
+function onTextField(event: IpcMainEvent, editable: unknown) {
+  for (const embedder of embedders) {
+    for (const host of embedder.hosts()) {
+      if (!host.hasContents(event.sender.id)) continue;
+      host.setFrameEditable(`${event.processId}:${event.frameId}`, editable === true);
+      return;
+    }
+  }
+}
+
 function onQuitRequest(event: IpcMainEvent) {
   const owner = ownerOf(event);
   if (owner) owner.embedder.quit(owner.host);
@@ -102,6 +146,7 @@ export function installEmbedderApi(target: EmbedderHost): void {
   if (embedders.size === 0) {
     ipcMain.on(THEME_REQUEST_CHANNEL, onThemeRequest);
     ipcMain.on(QUIT_CHANNEL, onQuitRequest);
+    ipcMain.on(TEXT_FIELD_CHANNEL, onTextField);
   }
   embedders.add(target);
 }
@@ -111,6 +156,7 @@ export function uninstallEmbedderApi(target: EmbedderHost): void {
   if (embedders.size === 0) {
     ipcMain.removeListener(THEME_REQUEST_CHANNEL, onThemeRequest);
     ipcMain.removeListener(QUIT_CHANNEL, onQuitRequest);
+    ipcMain.removeListener(TEXT_FIELD_CHANNEL, onTextField);
   }
 }
 

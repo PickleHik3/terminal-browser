@@ -138,6 +138,10 @@ export class PageHost {
   devtools: DevtoolsWindow | null = null;
   devtoolsFocused = false;
   private devtoolsFocusLost = false;
+  // Frames of the page that have a text field focused, by frame; the page has one if any does
+  private readonly editableFrames = new Set<string>();
+  textFieldFocused = false;
+  onTextFieldChange: (() => void) | null = null;
   onDevtoolsChange: (() => void) | null = null;
   onDevtoolsAction: ((action: DevtoolsAction) => void) | null = null;
   onContextMenu: ((params: Electron.ContextMenuParams) => void) | null = null;
@@ -183,6 +187,11 @@ export class PageHost {
     });
     this.window.webContents.setFrameRate(frameRate());
     this.window.on("closed", this.onWindowClosed);
+    this.window.webContents.on("did-start-navigation", (details) => {
+      if (!details.isMainFrame || details.isSameDocument) return;
+      this.editableFrames.clear();
+      this.syncTextField();
+    });
     this.window.webContents.on("will-navigate", (event, url) => {
       if (this.quitLink(url)) event.preventDefault();
     });
@@ -543,6 +552,19 @@ export class PageHost {
 
   pasteImage(image: PastedImage) {
     this.input.pasteImage(image);
+  }
+
+  setFrameEditable(frame: string, editable: boolean) {
+    if (editable) this.editableFrames.add(frame);
+    else this.editableFrames.delete(frame);
+    this.syncTextField();
+  }
+
+  private syncTextField() {
+    const focused = this.editableFrames.size > 0;
+    if (focused === this.textFieldFocused) return;
+    this.textFieldFocused = focused;
+    this.onTextFieldChange?.();
   }
 
   setActive(active: boolean) {

@@ -226,3 +226,32 @@ test("termux-launcher says the launcher is not running when its endpoint is miss
   const terminal = launcherTerminal({ dir: path.join(os.tmpdir(), "tb-no-launcher"), env: {} });
   await assert.rejects(terminal.listPanes(), /endpoint is missing: is Termux Launcher running\?/);
 });
+
+test("a text field's focus goes to the pane's text-field route", async (t) => {
+  const launcher = await fakeLauncher(t, { "POST /v1/panes/p1/text-field": ok });
+  const terminal = terminalFor(launcher);
+  await terminal.setTextFieldFocus("p1", true);
+  await terminal.setTextFieldFocus("p1", false);
+  assert.deepEqual(
+    launcher.requests.map((request) => [request.method, request.url, request.authorization, request.body]),
+    [
+      ["POST", "/v1/panes/p1/text-field", "Bearer secret", { focused: true }],
+      ["POST", "/v1/panes/p1/text-field", "Bearer secret", { focused: false }],
+    ],
+  );
+});
+
+test("a launcher without the text-field route is asked once, silently, and then left alone", async (t) => {
+  const launcher = await fakeLauncher(t, {});
+  const terminal = terminalFor(launcher);
+  await terminal.setTextFieldFocus("p1", true);
+  await terminal.setTextFieldFocus("p1", false);
+  await terminal.setTextFieldFocus("p1", true);
+  assert.equal(launcher.requests.length, 1);
+});
+
+test("a launcher that cannot be reached shuts the text-field route off too", async () => {
+  const terminal = launcherTerminal({ dir: "/nonexistent/.launcherctl", env: {} });
+  await terminal.setTextFieldFocus("p1", true);
+  await terminal.setTextFieldFocus("p1", false);
+});

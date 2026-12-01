@@ -310,6 +310,7 @@ export const WebView = forwardRef<WebViewHandle, WebViewProps>(function WebView(
       check: (check) => propsRef.current.onPermissionCheck?.(check) ?? false,
     };
     host.onQuit = () => registry.quit(entry);
+    host.onTextFieldChange = () => registry.refreshTextField();
     host.onFrameSubmitted = () => {
       for (const listener of frameListeners.current) listener();
     };

@@ -12,7 +12,7 @@ import type {
   WebViewHandle,
   WebViewState,
 } from "@zenbu-labs/pixel";
-import { detect } from "@zenbu-labs/pixel/terminal";
+import { detect, TextFieldReporter } from "@zenbu-labs/pixel/terminal";
 import type { Pane, Terminal } from "@zenbu-labs/pixel/terminal";
 
 import {
@@ -210,6 +210,14 @@ class Session {
   private readonly marker: string;
   private ownPane: Pane | null = null;
   private finding: Promise<Pane | null> | null = null;
+  private readonly textField = new TextFieldReporter({
+    send: async (focused) => {
+      const terminal = this.terminal;
+      if (!terminal?.setTextFieldFocus) return;
+      const pane = await this.findOwnPane();
+      if (pane) await terminal.setTextFieldFocus(pane.id, focused);
+    },
+  });
   private readonly argv: string[];
   private readonly sessionFlags: {
     clipboardRead: boolean;
@@ -398,8 +406,11 @@ class Session {
       onColors: () => this.render(),
       onFocus: (focused) => {
         if (focused) this.telemetry.used();
+        this.textField.setPaneFocused(focused);
       },
+      onTextField: (focused) => this.textField.setField(focused),
       onVisible: (visible) => {
+        this.textField.setVisible(visible);
         if (this.sessionHidden === !visible) return;
         this.sessionHidden = !visible;
         this.render();

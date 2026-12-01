@@ -1,6 +1,7 @@
 /// <reference path="../../electron/electron.d.ts" preserve="true" />
 export type { Detect, Direction, ListPanesOptions, Pane, PaneContext, PaneDetails, SplitRequest, Terminal } from "./terminal";
 export { canSplit } from "./terminal";
+export { TextFieldReporter } from "./text-field";
 export type { Run } from "./run";
 export { shellIn } from "./run";
 export { bracketedPaste, callerTty, PASTE_KEY, shellLiteral } from "./shared";

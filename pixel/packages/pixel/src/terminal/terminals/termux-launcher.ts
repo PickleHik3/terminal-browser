@@ -232,6 +232,7 @@ export function launcherTerminal({
   const call = launcherApi(dir, timeout);
   const proc = procfs(procRoot);
   let cached: { at: number; promise: Promise<Listing> } | null = null;
+  let textFieldRoute = true;
 
   function listing(): Promise<Listing> {
     if (cached && now() - cached.at < LISTING_TTL_MS) return cached.promise;
@@ -344,6 +345,15 @@ export function launcherTerminal({
     },
     async focusPane(pane) {
       await call("POST", `/v1/panes/${encodeURIComponent(pane)}/focus`, {});
+    },
+    // a launcher without this route fails once, and then it is not asked again
+    async setTextFieldFocus(pane, focused) {
+      if (!textFieldRoute) return;
+      try {
+        await call("POST", `/v1/panes/${encodeURIComponent(pane)}/text-field`, { focused });
+      } catch {
+        textFieldRoute = false;
+      }
     },
   };
 }

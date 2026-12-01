@@ -57,6 +57,7 @@ export interface RootOptions
   name?: string;
   onKey?: (event: EngineKeyEvent) => boolean | void;
   onQuit?: (view: WebViewHandle | null) => void;
+  onTextField?: (focused: boolean) => void;
   onExit?: (code: number) => void;
 }
 
@@ -258,6 +259,7 @@ export function createRoot(options: RootOptions = {}): Root {
     { quit: (entry: ViewEntry | null) => quit(entry) },
   );
   const views = registry;
+  views.onTextField = (focused) => options.onTextField?.(focused);
 
   embedder = {
     hosts: () => views.hosts(),

@@ -72,6 +72,8 @@ export interface Terminal {
   // must reach the program as a key, never wrapped in a bracketed paste
   pasteKey?(pane: string): Promise<void>;
   focusPane?(pane: string): Promise<void>;
+  // Lets a terminal with its own on-screen keyboard know a text field in the page has focus
+  setTextFieldFocus?(pane: string, focused: boolean): Promise<void>;
 }
 
 export type Detect = (env: NodeJS.ProcessEnv, run: Run) => Terminal | null;

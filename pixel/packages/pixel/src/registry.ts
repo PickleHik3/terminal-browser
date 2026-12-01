@@ -29,6 +29,8 @@ export class ViewRegistry {
   readonly views = new Set<ViewEntry>();
   focused: ViewEntry | null = null;
   terminalFocused = true;
+  onTextField: ((focused: boolean) => void) | null = null;
+  private textField = false;
   readonly resizeListeners = new Set<() => void>();
   readonly rectWatchers = new Set<() => number | undefined>();
 
@@ -57,6 +59,15 @@ export class ViewRegistry {
   unregister(entry: ViewEntry) {
     this.views.delete(entry);
     if (this.focused === entry) this.focused = null;
+    this.refreshTextField();
+  }
+
+  // True while the focused view's page has a text field focused.
+  refreshTextField() {
+    const focused = this.focused?.host?.textFieldFocused ?? false;
+    if (focused === this.textField) return;
+    this.textField = focused;
+    this.onTextField?.(focused);
   }
 
   *hosts(): Iterable<PageHost> {
@@ -70,15 +81,18 @@ export class ViewRegistry {
       if (!entry.host) entry.setActive?.(true);
     }
     const host = entry.host;
-    if (!host) return;
-    if (target === "devtools") host.focusDevtools();
-    else if (target === "page") host.focusContent();
+    if (host) {
+      if (target === "devtools") host.focusDevtools();
+      else if (target === "page") host.focusContent();
+    }
+    this.refreshTextField();
   }
 
   blur(entry: ViewEntry) {
     if (this.focused !== entry) return;
     this.setActive(entry, false);
     this.focused = null;
+    this.refreshTextField();
   }
 
   private setActive(entry: ViewEntry | null, active: boolean) {
@@ -178,7 +192,10 @@ export class ViewRegistry {
   restore(entry: ViewEntry) {
     if (this.focused !== null) return;
     if (this.terminalFocused) this.focus(entry);
-    else this.focused = entry;
+    else {
+      this.focused = entry;
+      this.refreshTextField();
+    }
   }
 
   private clipboardKeys(
