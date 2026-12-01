@@ -204,6 +204,8 @@ pub struct Terminal {
     clip_read: Option<ClipRead>,
     // if the terminal tells us when its palette changes (DEC private mode 2031)
     color_scheme_updates: bool,
+    // if the terminal tells us when our pane is hidden (DEC private mode 2033)
+    visibility_reports: bool,
     color_query: Option<ColorQuery>,
     kitty_keyboard: bool,
     pixel_mouse: bool,
@@ -440,6 +442,11 @@ impl Terminal {
             terminal.io.out().write_all(b"\x1b[?2031h")?;
             terminal.io.out().flush()?;
         }
+        terminal.visibility_reports = terminal.probe_visibility()?;
+        if terminal.visibility_reports {
+            terminal.io.out().write_all(b"\x1b[?2033h")?;
+            terminal.io.out().flush()?;
+        }
         Ok(terminal)
     }
 
@@ -464,6 +471,7 @@ impl Terminal {
             clipboard_data: false,
             clip_read: None,
             color_scheme_updates: false,
+            visibility_reports: false,
             color_query: None,
             kitty_keyboard: false,
             pixel_mouse: false,
@@ -525,6 +533,7 @@ impl Terminal {
                         self.focused = focused;
                         Event::Focus(focused)
                     }
+                    RawEvent::Visible(visible) => Event::Visible(visible),
                     RawEvent::WindowSize(ws) => {
                         if let TtyHandle::Stream { size, .. } = &mut self.io {
                             *size = ws;
@@ -940,6 +949,12 @@ impl Terminal {
         Ok(self.read_report(150, parse_decrqm_2031)?.unwrap_or(false))
     }
 
+    fn probe_visibility(&mut self) -> io::Result<bool> {
+        self.io.out().write_all(b"\x1b[?2033$p")?;
+        self.io.out().flush()?;
+        Ok(self.read_report(150, parse_decrqm_2033)?.unwrap_or(false))
+    }
+
     fn color_queries() -> Vec<u8> {
         let mut query = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\".to_vec();
         for i in 0..16 {
@@ -1277,6 +1292,9 @@ impl Drop for Terminal {
         if self.color_scheme_updates {
             let _ = self.io.out().write_all(b"\x1b[?2031l");
         }
+        if self.visibility_reports {
+            let _ = self.io.out().write_all(b"\x1b[?2033l");
+        }
         self.restore_pointer_shape();
         let _ = self.io.out().write_all(
             b"\x1b[<u\x1b[?2048l\x1b[?2004l\x1b[?1004l\x1b[?5523l\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[?1049l",
@@ -1302,6 +1320,7 @@ enum RawEvent {
     Clip(ClipPacket),
     Color(ColorSlot, [u8; 4]),
     ColorSchemeChanged,
+    Visible(bool),
     MousePixels(bool),
 }
 
@@ -1643,6 +1662,8 @@ fn parse_csi(buf: &[u8]) -> Option<(RawEvent, usize)> {
             RawEvent::MousePixels(parse_decrqm_1016(&buf[..end]) == Some(true))
         }
         // `CSI ? 997 ; 1 n` — the terminal's palette changed under us.
+        // `CSI ? 999 ; 2 n` — the pane is hidden; any other value means visible.
+        b'n' if params.starts_with(b"?999;") => RawEvent::Visible(params != b"?999;2"),
         b'n' if params.starts_with(b"?997") => RawEvent::ColorSchemeChanged,
         _ => RawEvent::Key(KeyEvent::plain(Key::Unknown)),
     };
@@ -1907,6 +1928,12 @@ fn parse_decrqm_5522(buf: &[u8]) -> Option<bool> {
 
 fn parse_decrqm_2031(buf: &[u8]) -> Option<bool> {
     let start = buf.windows(8).position(|w| w == b"\x1b[?2031;")? + 8;
+    let ps = *buf.get(start)?;
+    Some(ps == b'1' || ps == b'2')
+}
+
+fn parse_decrqm_2033(buf: &[u8]) -> Option<bool> {
+    let start = buf.windows(8).position(|w| w == b"\x1b[?2033;")? + 8;
     let ps = *buf.get(start)?;
     Some(ps == b'1' || ps == b'2')
 }
@@ -2300,6 +2327,24 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_visibility_report() {
+        assert_eq!(parse_event(b"\x1b[?999;2n"), Some((RawEvent::Visible(false), 9)));
+        assert_eq!(parse_event(b"\x1b[?999;1n"), Some((RawEvent::Visible(true), 9)));
+        assert_eq!(parse_event(b"\x1b[?999;7n"), Some((RawEvent::Visible(true), 9)));
+        assert_eq!(parse_event(b"\x1b[?998n"), Some((key(Key::Unknown), 7)));
+        assert_eq!(parse_event(b"\x1b[?997;1n"), Some((RawEvent::ColorSchemeChanged, 9)));
+    }
+
+    #[test]
+    fn decrqm_2033_replies_say_whether_visibility_reports_are_supported() {
+        assert_eq!(parse_decrqm_2033(b"\x1b[?2033;1$y"), Some(true));
+        assert_eq!(parse_decrqm_2033(b"\x1b[?2033;2$y"), Some(true));
+        assert_eq!(parse_decrqm_2033(b"\x1b[?2033;0$y"), Some(false));
+        assert_eq!(parse_decrqm_2033(b"\x1b[?2033;4$y"), Some(false));
+        assert_eq!(parse_decrqm_2033(b""), None, "terminal never answered");
+    }
+
+    #[test]
     fn decrqm_replies_say_whether_a_mode_is_supported() {
         assert_eq!(parse_decrqm_2031(b"\x1b[?2031;1$y"), Some(true));
         assert_eq!(parse_decrqm_2031(b"\x1b[?2031;2$y"), Some(true));
@@ -2667,6 +2712,16 @@ mod tty_tests {
         mode_1016: Option<&'static [u8]>,
         mode_1016_delay: Duration,
     ) -> std::thread::JoinHandle<()> {
+        fake_terminal_answering(master, mode_1016, mode_1016_delay, b"\x1b[?2033;0$y", None)
+    }
+
+    fn fake_terminal_answering(
+        master: &std::fs::File,
+        mode_1016: Option<&'static [u8]>,
+        mode_1016_delay: Duration,
+        mode_2033: &'static [u8],
+        visibility_writes: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+    ) -> std::thread::JoinHandle<()> {
         let mut master = master.try_clone().unwrap();
         std::thread::spawn(move || {
             let mut seen = Vec::new();
@@ -2696,6 +2751,13 @@ mod tty_tests {
                     Some(b"\x1b[?5522;0$y".to_vec())
                 } else if seen.ends_with(b"\x1b[?2031$p") {
                     Some(b"\x1b[?2031;0$y".to_vec())
+                } else if seen.ends_with(b"\x1b[?2033$p") {
+                    Some(mode_2033.to_vec())
+                } else if seen.ends_with(b"\x1b[?2033h") || seen.ends_with(b"\x1b[?2033l") {
+                    if let Some(log) = &visibility_writes {
+                        log.lock().unwrap().push(*seen.last().unwrap());
+                    }
+                    None
                 } else if seen.ends_with(b"\x1b[>0q") {
                     Some(b"\x1bP>|fake 0.0\x1b\\".to_vec())
                 } else if seen.ends_with(b"\x1b[5n") {
@@ -2731,6 +2793,34 @@ mod tty_tests {
             _ => return None,
         };
         Some(format!("\x1b_Gi={};{error}\x1b\\", id?).into_bytes())
+    }
+
+    #[test]
+    fn visibility_reports_are_enabled_only_when_the_terminal_supports_them() {
+        for (reply, supported) in [
+            (b"\x1b[?2033;2$y".as_slice(), true),
+            (b"\x1b[?2033;1$y".as_slice(), true),
+            (b"\x1b[?2033;0$y".as_slice(), false),
+        ] {
+            let (master, _slave, path) = open_pty();
+            let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let _terminal = fake_terminal_answering(
+                &master,
+                Some(b"\x1b[?1016;0$y"),
+                Duration::ZERO,
+                reply,
+                Some(writes.clone()),
+            );
+            let term = open(&path, Wrapper::None);
+            assert_eq!(term.visibility_reports, supported);
+            std::thread::sleep(Duration::from_millis(100));
+            let expected: &[u8] = if supported { b"h" } else { b"" };
+            assert_eq!(writes.lock().unwrap().as_slice(), expected, "enable");
+            drop(term);
+            std::thread::sleep(Duration::from_millis(100));
+            let expected: &[u8] = if supported { b"hl" } else { b"" };
+            assert_eq!(writes.lock().unwrap().as_slice(), expected, "teardown");
+        }
     }
 
     #[test]
