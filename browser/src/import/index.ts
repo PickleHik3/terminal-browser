@@ -17,6 +17,7 @@ import { browserApp } from "./sources";
 import type { BrowserInfo, ImportProfile, ImportSource } from "./sources";
 
 export { findSources } from "./sources";
+export { secretStoreAvailable } from "./secret-store";
 export type { ImportProfile, ImportSource } from "./sources";
 export { ImportError } from "./cookie";
 export type { ImportFailure } from "./cookie";

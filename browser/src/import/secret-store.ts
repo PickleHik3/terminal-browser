@@ -24,16 +24,27 @@ const DENIED = [-128, -25293];
 
 let loaded: NativeModule | null = null;
 
-function nativeModule(): NativeModule {
+// Builds without the addon (Termux's) have no way to read a browser's saved key.
+export function secretStoreAvailable(): boolean {
+  return findUpwards(MODULE) !== null;
+}
+
+function nativeModule(): NativeModule | null {
   if (loaded) return loaded;
   const file = findUpwards(MODULE);
-  if (!file) throw new Error(`${MODULE} is missing; run pnpm --filter terminal-browser-native build`);
+  if (!file) return null;
   loaded = require(file) as NativeModule;
   return loaded;
 }
 
+function noStore(detail: string): StoredSecret {
+  return { found: false, reason: "unavailable", detail: `${detail}: no secret store in this build` };
+}
+
 export async function readKeychainPassword(service: string, account: string): Promise<StoredSecret> {
-  const { status, password } = await nativeModule().readKeychainPassword(service, account);
+  const native = nativeModule();
+  if (!native) return noStore(service);
+  const { status, password } = await native.readKeychainPassword(service, account);
   if (status === 0 && password) return { found: true, password };
   const detail = `${service}: ${status}`;
   if (status === ITEM_NOT_FOUND) return { found: false, reason: "missing", detail };
@@ -48,9 +59,13 @@ function settle(secret: NativeSecret, what: string): StoredSecret {
 }
 
 export async function readSecretServicePassword(application: string): Promise<StoredSecret> {
-  return settle(await nativeModule().readSecretServicePassword({ application }), `Secret Service application=${application}`);
+  const what = `Secret Service application=${application}`;
+  const native = nativeModule();
+  return native ? settle(await native.readSecretServicePassword({ application }), what) : noStore(what);
 }
 
 export async function readKWalletPassword(folder: string, key: string): Promise<StoredSecret> {
-  return settle(await nativeModule().readKwalletPassword(folder, key), `KWallet ${folder}/${key}`);
+  const what = `KWallet ${folder}/${key}`;
+  const native = nativeModule();
+  return native ? settle(await native.readKwalletPassword(folder, key), what) : noStore(what);
 }

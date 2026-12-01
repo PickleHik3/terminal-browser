@@ -431,3 +431,15 @@ test("every linux chromium browser can be decrypted from the keyring and every i
   }
   assert.ok(!linux.some((browser) => browser.kind === "safari"));
 });
+
+test("a build without the secret store addon reads no key and does not throw", { skip: require("../dist/import/secret-store.js").secretStoreAvailable() }, async () => {
+  const { readKeychainPassword, readKWalletPassword, readSecretServicePassword } = require("../dist/import/secret-store.js");
+  for (const secret of [
+    await readKeychainPassword("Chrome Safe Storage", "Chrome"),
+    await readSecretServicePassword("chrome"),
+    await readKWalletPassword("Chromium Keys", "Chromium Safe Storage"),
+  ]) {
+    assert.equal(secret.found, false);
+    assert.equal(secret.reason, "unavailable");
+  }
+});

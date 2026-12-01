@@ -77,7 +77,7 @@ import type { SearchUrl } from "../url";
 import { HOME_URL, START_URL } from "../pages/scheme";
 import type { PageContext } from "../pages/scheme";
 import { makeTheme } from "../ui/theme";
-import { browserIcon, findSources, ImportError, importProfile } from "../import";
+import { browserIcon, findSources, ImportError, importProfile, secretStoreAvailable } from "../import";
 import type { ImportFailure, ImportSource } from "../import";
 import { BROWSING_DATA_KINDS, browsingSession, clearBrowsingData } from "./browsing-data";
 import type { BrowsingDataKind } from "./browsing-data";
@@ -187,7 +187,7 @@ function matchApps(apps: RegisteredApp[], query: string): RegisteredApp[] {
     .map((entry) => entry.app);
 }
 
-const IMPORT_SUPPORTED = process.platform === "darwin" || process.platform === "linux";
+const IMPORT_SUPPORTED = (process.platform === "darwin" || process.platform === "linux") && secretStoreAvailable();
 const FULL_DISK_ACCESS_SETTINGS = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 
 interface ClearDataState {
