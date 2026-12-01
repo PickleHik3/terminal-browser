@@ -338,7 +338,7 @@ export const WebView = forwardRef<WebViewHandle, WebViewProps>(function WebView(
       }
     } else if (focusLostToHide.current) {
       focusLostToHide.current = false;
-      if (registry.focused === null) registry.focus(entry);
+      registry.restore(entry);
     }
   }, [hidden, collapsed]);
 

@@ -55,3 +55,40 @@ test("focus-in restores the view that took focus meanwhile, not the earlier one"
   registry.handleTerminalFocus(true);
   assert.deepEqual(log, ["b:active=true"]);
 });
+
+test("hide then show while the pane is focused focuses the page", () => {
+  const { registry, entry, log } = fixture();
+  const view = entry("a");
+  registry.focus(view);
+  registry.blur(view);
+  log.length = 0;
+  registry.restore(view);
+  assert.deepEqual(log, ["a:focus"]);
+  assert.equal(registry.focused, view);
+});
+
+test("focus-out, hide, show does not focus the page, and focus-in then does", () => {
+  const { registry, entry, log } = fixture();
+  const view = entry("a");
+  registry.focus(view);
+  registry.handleTerminalFocus(false);
+  registry.blur(view);
+  log.length = 0;
+  registry.restore(view);
+  assert.deepEqual(log, []);
+  registry.handleTerminalFocus(true);
+  assert.deepEqual(log, ["a:active=true"]);
+});
+
+test("show does not take focus from a view that has it", () => {
+  const { registry, entry, log } = fixture();
+  const a = entry("a");
+  const b = entry("b");
+  registry.focus(a);
+  registry.blur(a);
+  registry.focus(b);
+  log.length = 0;
+  registry.restore(a);
+  assert.deepEqual(log, []);
+  assert.equal(registry.focused, b);
+});

@@ -173,6 +173,14 @@ export class ViewRegistry {
     this.setActive(this.focused, focused);
   }
 
+  // After a hide, give the view its focus back. While the terminal pane is unfocused the view is
+  // only marked, and gets its focus when the pane does.
+  restore(entry: ViewEntry) {
+    if (this.focused !== null) return;
+    if (this.terminalFocused) this.focus(entry);
+    else this.focused = entry;
+  }
+
   private clipboardKeys(
     event: EngineKeyEvent,
     target: { selectionText(): Promise<string> } | PageInput,
