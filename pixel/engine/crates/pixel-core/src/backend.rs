@@ -133,6 +133,10 @@ pub trait Backend: Any + Send {
         None
     }
 
+    fn frame_hold(&self) -> Option<Instant> {
+        None
+    }
+
     fn image_rate_limit(&self) -> Option<f32> {
         None
     }

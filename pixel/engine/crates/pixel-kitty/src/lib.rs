@@ -94,6 +94,8 @@ pub struct Kitty {
     placeholders: Option<(u32, u32)>,
     placed_grid: Option<(u32, u32)>,
     identity: Identity,
+    answers_device_attributes: bool,
+    pacing: present::Pacing,
     present: Presenter,
     patches: present::Patched,
     animation: present::Animation,
@@ -165,6 +167,7 @@ impl Kitty {
                 kitty.transport = kitty.probe_transport(tty, env)?;
                 kitty.identity = kitty.probe_identity(tty, env)?;
                 kitty.present = kitty.choose_present(tty, env)?;
+                kitty.choose_pacing(env);
             }
         }
         Ok(kitty)
@@ -193,6 +196,8 @@ impl Kitty {
             placeholders: None,
             placed_grid: None,
             identity: Identity::Unknown,
+            answers_device_attributes: false,
+            pacing: present::Pacing::default(),
             present: Presenter::Full,
             patches: present::Patched::default(),
             animation: present::Animation::default(),
@@ -274,6 +279,10 @@ impl Kitty {
         {
             pixel_core::logging::info("terminal", format!("frame transport forced to {forced:?}"));
             return Ok(forced);
+        }
+        if present::ssh_from_another_machine(env) {
+            pixel_core::logging::info("terminal", "over ssh the terminal cannot open our frame files, sending pixels inline");
+            return Ok(FrameTransport::Inline);
         }
         let probe = self.probe_frames(tty)?;
         if probe == FrameProbe::Unanswered && self.wrapper.relayed() && !present::over_ssh(env) {
@@ -420,6 +429,26 @@ impl Kitty {
             self.cell = Some(cell);
             self.cell_change = Some(cell);
         }
+    }
+
+    fn choose_pacing(&mut self, env: &dyn Vars) {
+        if !present::over_ssh(env) || self.transport != FrameTransport::Inline || self.wrapper.relayed() {
+            return;
+        }
+        if self.answers_device_attributes {
+            self.pacing.start();
+            pixel_core::logging::info("terminal", "over ssh each frame waits until the terminal has taken in the one before");
+        } else {
+            pixel_core::logging::warn("terminal", "over ssh frames go unpaced, the terminal did not answer a device attributes query");
+        }
+    }
+
+    pub fn frame_hold(&self) -> Option<Instant> {
+        self.pacing.hold_until()
+    }
+
+    pub fn terminal_caught_up(&mut self) {
+        self.pacing.answered();
     }
 
     pub fn present_at(&mut self, at: Option<Instant>) {

@@ -12,6 +12,7 @@ mod full;
 mod layer;
 mod merge;
 mod overlay;
+mod pacing;
 mod patched;
 mod transmit_strategy;
 mod screen;
@@ -21,9 +22,13 @@ mod webview;
 pub(crate) use flash::Flashes;
 pub(crate) use animation::Animation;
 pub(crate) use overlay::Overlay;
+pub(crate) use pacing::{DEVICE_ATTRIBUTES_QUERY, Pacing};
 pub(crate) use patched::Patched;
 
 const IDENTITY_PROBE_TIMEOUT_MS: u64 = 150;
+// Over ssh a reply takes a network round trip, which on a phone link can pass a second. The probe
+// asks for device attributes after the version, so it ends at the first answer either way.
+const SSH_IDENTITY_PROBE_TIMEOUT_MS: u64 = 2500;
 
 const FRAME_EDIT_PROBE_ID: u32 = 302;
 const FRAME_EDIT_PROBE_TIMEOUT_MS: u64 = 1200;
@@ -250,6 +255,20 @@ pub(super) fn over_ssh(env: &dyn Vars) -> bool {
         .any(|key| env.var(key).is_some_and(|value| !value.is_empty()))
 }
 
+// `SSH_CONNECTION` reads "client-address client-port server-address server-port"; only an ssh
+// from this same machine leaves the terminal able to open our frame files.
+pub(super) fn ssh_from_another_machine(env: &dyn Vars) -> bool {
+    if !over_ssh(env) {
+        return false;
+    }
+    let connection = env.var("SSH_CONNECTION").unwrap_or_default();
+    let fields: Vec<&str> = connection.split_whitespace().collect();
+    match fields.as_slice() {
+        [client, _, server, _] => client != server,
+        _ => true,
+    }
+}
+
 pub(super) fn parse_frame_edit_reply(buf: &[u8]) -> Option<bool> {
     let needle = format!("Gi={FRAME_EDIT_PROBE_ID}");
     let pos = buf.windows(needle.len()).position(|w| w == needle.as_bytes())?;
@@ -302,6 +321,32 @@ fn parse_version(text: &str) -> (u32, u32, u32) {
     )
 }
 
+pub(super) struct IdentityAnswers {
+    pub(super) version: Option<Identity>,
+    pub(super) attributes: Option<std::ops::Range<usize>>,
+}
+
+// Terminals answer in order, so a device attributes answer ends the wait: a version answer comes
+// before it or not at all. When the two arrive side by side, the range covers both.
+pub(super) fn find_identity_answers(buf: &[u8]) -> IdentityAnswers {
+    let version = find_xtversion(buf);
+    let attributes = pacing::find_device_attributes(buf);
+    let version = version.filter(|(_, range)| attributes.as_ref().is_none_or(|answer| range.start < answer.start));
+    let attributes = attributes.map(|answer| match &version {
+        Some((_, range)) if range.end == answer.start => range.start..answer.end,
+        _ => answer,
+    });
+    IdentityAnswers { version: version.map(|(identity, _)| identity), attributes }
+}
+
+fn ghostty_from_env(env: &dyn Vars) -> Option<Identity> {
+    if env.var("TERM_PROGRAM").as_deref() != Some("ghostty") {
+        return None;
+    }
+    let version = env.var("TERM_PROGRAM_VERSION").map(|v| parse_version(&v)).unwrap_or((0, 0, 0));
+    Some(Identity::Ghostty { version })
+}
+
 // The environment cannot say which engine answers, so it assumes the one that needs the extra delete.
 fn launcher_from_env(env: &dyn Vars) -> Option<Identity> {
     if env.var("TERM_PROGRAM").as_deref() != Some("termux-launcher") {
@@ -316,12 +361,11 @@ impl Kitty {
         if self.wrapper.relayed() {
             return Ok(Identity::Unknown);
         }
-        if env.var("TERM_PROGRAM").as_deref() == Some("ghostty") {
-            let version = env
-                .var("TERM_PROGRAM_VERSION")
-                .map(|v| parse_version(&v))
-                .unwrap_or((0, 0, 0));
-            return Ok(Identity::Ghostty { version });
+        if over_ssh(env) {
+            return self.probe_identity_over_ssh(tty, env);
+        }
+        if let Some(ghostty) = ghostty_from_env(env) {
+            return Ok(ghostty);
         }
         self.io.out().write_all(b"\x1b[>0q")?;
         self.io.out().flush()?;
@@ -329,6 +373,31 @@ impl Kitty {
         let answered = ask(tty, wait, true, find_xtversion)?.unwrap_or(Identity::Unknown);
         Ok(match answered {
             Identity::Unknown => launcher_from_env(env).unwrap_or(Identity::Unknown),
+            known => known,
+        })
+    }
+
+    fn probe_identity_over_ssh(&mut self, tty: &mut dyn Tty, env: &dyn Vars) -> io::Result<Identity> {
+        let started = std::time::Instant::now();
+        self.io.out().write_all(b"\x1b[>0q")?;
+        self.io.out().write_all(DEVICE_ATTRIBUTES_QUERY)?;
+        self.io.out().flush()?;
+        let mut answered = Identity::Unknown;
+        self.answers_device_attributes = tty.read_reply(SSH_IDENTITY_PROBE_TIMEOUT_MS, true, &mut |buf| {
+            let answers = find_identity_answers(buf);
+            answered = answers.version.unwrap_or(Identity::Unknown);
+            answers.attributes
+        })?;
+        pixel_core::logging::info(
+            "terminal",
+            format!(
+                "over ssh the terminal answered as {answered:?} in {} ms, device attributes {}",
+                started.elapsed().as_millis(),
+                self.answers_device_attributes
+            ),
+        );
+        Ok(match answered {
+            Identity::Unknown => ghostty_from_env(env).or_else(|| launcher_from_env(env)).unwrap_or(Identity::Unknown),
             known => known,
         })
     }
@@ -371,10 +440,16 @@ impl Kitty {
         if body.is_empty() {
             return Ok(0);
         }
-        let mut out = Vec::with_capacity(body.len() + 16);
+        let mut out = Vec::with_capacity(body.len() + 16 + DEVICE_ATTRIBUTES_QUERY.len());
         out.extend_from_slice(b"\x1b[?2026h");
         out.extend_from_slice(body);
         out.extend_from_slice(b"\x1b[?2026l");
+        if self.pacing.on() {
+            if self.pacing.gave_up_waiting(std::time::Instant::now()) {
+                pixel_core::logging::warn("terminal", "the terminal never answered after the last frame, sending the next one anyway");
+            }
+            out.extend_from_slice(DEVICE_ATTRIBUTES_QUERY);
+        }
         if let Some(at) = self.present_at.take() {
             self.ready_at = Some(std::time::Instant::now());
             pixel_core::profiler::span("present.wait", || pixel_core::backend::sleep_until(at));
@@ -383,6 +458,7 @@ impl Kitty {
             self.io.out().write_all(&out)?;
             self.io.out().flush()
         })?;
+        self.pacing.sent(std::time::Instant::now());
         Ok(out.len())
     }
 

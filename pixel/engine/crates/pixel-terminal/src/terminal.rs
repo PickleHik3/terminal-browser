@@ -33,6 +33,7 @@ pub enum Event {
         ok: bool,
     },
     ColorSchemeChanged,
+    DeviceAttributes,
     Colors(HostColors),
     Devtools,
 }
@@ -597,6 +598,7 @@ impl Terminal {
                         None => continue,
                     },
                     RawEvent::ColorSchemeChanged => Event::ColorSchemeChanged,
+                    RawEvent::DeviceAttributes => Event::DeviceAttributes,
                     RawEvent::Color(slot, rgba) => match self.collect_color(slot, rgba) {
                         Some(colors) => Event::Colors(colors),
                         None => continue,
@@ -1328,6 +1330,7 @@ enum RawEvent {
     Clip(ClipPacket),
     Color(ColorSlot, [u8; 4]),
     ColorSchemeChanged,
+    DeviceAttributes,
     Visible(bool),
     MousePixels(bool),
 }
@@ -1673,6 +1676,7 @@ fn parse_csi(buf: &[u8]) -> Option<(RawEvent, usize)> {
         // `CSI ? 999 ; 2 n` — the pane is hidden; any other value means visible.
         b'n' if params.starts_with(b"?999;") => RawEvent::Visible(params != b"?999;2"),
         b'n' if params.starts_with(b"?997") => RawEvent::ColorSchemeChanged,
+        b'c' if params.starts_with(b"?") => RawEvent::DeviceAttributes,
         _ => RawEvent::Key(KeyEvent::plain(Key::Unknown)),
     };
     Some((event, end))
@@ -2380,6 +2384,13 @@ mod tests {
     fn reads_the_color_scheme_notification() {
         assert_eq!(parse_event(b"\x1b[?997;1n"), Some((RawEvent::ColorSchemeChanged, 9)));
         assert_eq!(parse_event(b"\x1b[?997;2n"), Some((RawEvent::ColorSchemeChanged, 9)));
+    }
+
+    #[test]
+    fn device_attribute_answers_are_read_apart_from_keys() {
+        assert_eq!(parse_event(b"\x1b[?62;22;52c"), Some((RawEvent::DeviceAttributes, 12)));
+        assert_eq!(parse_event(b"\x1b[?62c"), Some((RawEvent::DeviceAttributes, 6)));
+        assert_eq!(parse_event(b"\x1b[>1;10;0c"), Some((key(Key::Unknown), 10)));
     }
 
     #[test]

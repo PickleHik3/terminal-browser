@@ -352,6 +352,10 @@ impl TerminalBackend {
                 self.resized.take().map(Event::Resize)
             }
             terminal::Event::ClipboardData { items, ok } => Some(Event::ClipboardData { items, ok }),
+            terminal::Event::DeviceAttributes => {
+                self.presenter.terminal_caught_up();
+                None
+            }
             terminal::Event::ColorSchemeChanged => {
                 self.schedule_color_request(COLOR_SETTLE_DELAY);
                 None
@@ -469,6 +473,10 @@ impl Backend for TerminalBackend {
 
     fn byte_rate_limit(&self) -> Option<f32> {
         self.presenter.byte_rate_limit()
+    }
+
+    fn frame_hold(&self) -> Option<Instant> {
+        self.presenter.frame_hold()
     }
 
     fn image_rate_limit(&self) -> Option<f32> {

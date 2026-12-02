@@ -55,7 +55,7 @@ impl Engine {
         };
         let wait = transfer(self.last_frame_bytes, self.backend.byte_rate_limit())
             .max(transfer(self.backend.last_image_bytes(), self.backend.image_rate_limit()));
-        next_frame_at(self.frame_slot, self.frame_interval(), self.last_frame, wait)
+        next_frame_at(self.frame_slot, self.frame_interval(), self.last_frame, wait).max(self.backend.frame_hold())
     }
 
     pub fn since_input(&self) -> Duration {

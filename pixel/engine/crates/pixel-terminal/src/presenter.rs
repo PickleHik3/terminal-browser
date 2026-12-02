@@ -51,6 +51,10 @@ pub(crate) trait Presenter: Send {
     fn byte_rate_limit(&self) -> Option<f32> {
         None
     }
+    fn frame_hold(&self) -> Option<Instant> {
+        None
+    }
+    fn terminal_caught_up(&mut self) {}
     fn image_rate_limit(&self) -> Option<f32> {
         None
     }
@@ -200,6 +204,14 @@ impl Presenter for KittyPresenter {
 
     fn byte_rate_limit(&self) -> Option<f32> {
         self.kitty.frames_are_inline().then_some(INLINE_BYTES_PER_SEC)
+    }
+
+    fn frame_hold(&self) -> Option<Instant> {
+        self.kitty.frame_hold()
+    }
+
+    fn terminal_caught_up(&mut self) {
+        self.kitty.terminal_caught_up();
     }
 
     fn image_rate_limit(&self) -> Option<f32> {

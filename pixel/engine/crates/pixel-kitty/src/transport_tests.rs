@@ -260,3 +260,115 @@ fn the_image_rate_env_var_reads_auto_uncapped_or_megabytes_and_ignores_the_rest(
     }
     assert_eq!(forced_image_rate(&Env::default()), None);
 }
+
+fn ssh_terminal(answer: Option<&'static [u8]>, delay: Duration) -> (Kitty, PtyTty) {
+    let (master, slave) = open_pty();
+    let mut raw = rustix::termios::tcgetattr(&slave).unwrap();
+    raw.make_raw();
+    rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &raw).unwrap();
+    let tty = PtyTty { file: slave, wrapper: Wrapper::None, pending: Vec::new() };
+    let term = Kitty::blank(tty.output().unwrap(), Wrapper::None, None);
+    let mut reader = master;
+    std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut byte = [0u8; 1];
+        while reader.read_exact(&mut byte).is_ok() {
+            seen.push(byte[0]);
+            if seen.ends_with(b"\x1b[c") {
+                seen.clear();
+                std::thread::sleep(delay);
+                if let Some(answer) = answer
+                    && reader.write_all(answer).is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+    (term, tty)
+}
+
+fn ssh_env() -> Env {
+    Env(HashMap::from([("SSH_CONNECTION".to_string(), "100.64.0.2 51000 100.64.0.1 22".to_string())]))
+}
+
+#[test]
+fn over_ssh_the_identity_probe_waits_for_a_slow_answer_and_keeps_typed_keys() {
+    let (mut term, mut tty) = ssh_terminal(
+        Some(b"x\x1bP>|termux-launcher(2.0.1) (libghostty-vt 1.0)\x1b\\\x1b[?62;22cy"),
+        Duration::from_millis(600),
+    );
+    let identity = term.probe_identity(&mut tty, &ssh_env()).unwrap();
+    assert_eq!(identity, present::Identity::TermuxLauncher { version: (2, 0, 1), fast_core: true });
+    assert!(term.answers_device_attributes);
+    let mut rest = tty.pending.clone();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while rest.len() < 2 && Instant::now() < deadline {
+        let mut chunk = [0u8; 16];
+        let n = tty.file.read(&mut chunk).unwrap();
+        rest.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(rest, b"xy", "keys typed beside the answers stay in the input");
+}
+
+#[test]
+fn over_ssh_a_terminal_without_a_version_answer_ends_the_probe_at_its_attributes() {
+    let (mut term, mut tty) = ssh_terminal(Some(b"\x1b[?62c"), Duration::from_millis(300));
+    let started = Instant::now();
+    let identity = term.probe_identity(&mut tty, &ssh_env()).unwrap();
+    assert_eq!(identity, present::Identity::Unknown);
+    assert!(term.answers_device_attributes);
+    assert!(started.elapsed() < Duration::from_millis(1500), "took {:?}", started.elapsed());
+}
+
+#[test]
+fn over_ssh_a_silent_terminal_gets_unpaced_inline_frames() {
+    let (mut term, mut tty) = ssh_terminal(None, Duration::ZERO);
+    let env = ssh_env();
+    term.transport = term.probe_transport(&mut tty, &env).unwrap();
+    assert!(term.frames_are_inline());
+    term.identity = term.probe_identity(&mut tty, &env).unwrap();
+    assert_eq!(term.identity, present::Identity::Unknown);
+    term.choose_pacing(&env);
+    assert!(!term.pacing.on());
+}
+
+#[test]
+fn over_ssh_each_frame_asks_for_an_answer_and_holds_the_next_until_it_comes() {
+    let (mut term, mut tty) = ssh_terminal(Some(b"\x1b[?62c"), Duration::ZERO);
+    let env = ssh_env();
+    term.transport = term.probe_transport(&mut tty, &env).unwrap();
+    term.identity = term.probe_identity(&mut tty, &env).unwrap();
+    term.choose_pacing(&env);
+    assert!(term.pacing.on());
+    assert_eq!(term.frame_hold(), None);
+    term.write_synchronized(b"frame").unwrap();
+    assert!(term.frame_hold().is_some(), "the next frame waits for the terminal");
+    term.terminal_caught_up();
+    assert_eq!(term.frame_hold(), None);
+}
+
+#[test]
+fn local_frames_carry_no_answer_request() {
+    let (master, slave) = open_pty();
+    let mut raw = rustix::termios::tcgetattr(&slave).unwrap();
+    raw.make_raw();
+    rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &raw).unwrap();
+    let mut term = Kitty::blank(Output::new(Box::new(slave), None), Wrapper::None, None);
+    term.choose_pacing(&Env::default());
+    term.write_synchronized(b"frame").unwrap();
+    let mut buf = [0u8; 64];
+    let n = (&master).read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"\x1b[?2026hframe\x1b[?2026l");
+    assert_eq!(term.frame_hold(), None);
+}
+
+#[test]
+fn ssh_from_this_machine_still_probes_frame_files() {
+    let local = Env(HashMap::from([("SSH_CONNECTION".to_string(), "127.0.0.1 51000 127.0.0.1 22".to_string())]));
+    assert!(present::over_ssh(&local));
+    assert!(!present::ssh_from_another_machine(&local));
+    assert!(present::ssh_from_another_machine(&ssh_env()));
+    assert!(present::ssh_from_another_machine(&Env(HashMap::from([("SSH_TTY".to_string(), "/dev/pts/3".to_string())]))));
+    assert!(!present::ssh_from_another_machine(&Env::default()));
+}
