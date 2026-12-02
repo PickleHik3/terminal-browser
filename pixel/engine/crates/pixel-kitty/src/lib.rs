@@ -15,6 +15,7 @@ mod transport_tests;
 mod wrapper;
 
 pub use herdr::HerdrTarget;
+pub use present::over_ssh;
 pub use kitty::kitty_transmit;
 pub use wrapper::Wrapper;
 

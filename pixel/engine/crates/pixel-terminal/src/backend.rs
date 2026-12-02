@@ -95,10 +95,11 @@ pub(crate) fn window_from(ws: &WindowSize, cell: (u32, u32), cell_is_exact: bool
 
 impl TerminalBackend {
     pub fn new(options: TerminalOptions) -> io::Result<Self> {
+        let over_ssh = pixel_kitty::over_ssh(&options.session_env);
         let open = |pixel_mouse: bool| match (&options.stream, &options.tty) {
-            (Some(stream), _) => Terminal::connect_stream(&stream.socket, stream.size, options.wrapper, pixel_mouse),
-            (None, Some(path)) => Terminal::open(path, options.wrapper, pixel_mouse),
-            (None, None) => Terminal::new(options.wrapper, pixel_mouse),
+            (Some(stream), _) => Terminal::connect_stream(&stream.socket, stream.size, options.wrapper, pixel_mouse, over_ssh),
+            (None, Some(path)) => Terminal::open(path, options.wrapper, pixel_mouse, over_ssh),
+            (None, None) => Terminal::new(options.wrapper, pixel_mouse, over_ssh),
         };
         let (mut term, presenter): (Terminal, Box<dyn Presenter>) = match (&options.host, options.renderer) {
             (Some(host), _) => {

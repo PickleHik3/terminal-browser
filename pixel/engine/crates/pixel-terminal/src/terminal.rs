@@ -75,6 +75,29 @@ pub enum ColorSlot {
 const COLOR_SLOT_COUNT: usize = 18;
 const COLOR_QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
 const COLOR_QUERY_IDLE: Duration = Duration::from_millis(250);
+const SSH_PROBE_TIMEOUT_MS: u64 = 2500;
+const DEVICE_ATTRIBUTES_QUERY: &[u8] = b"\x1b[c";
+
+#[derive(Default)]
+struct StartupAnswers {
+    kitty_keyboard: Option<bool>,
+    mouse_pixels: Option<bool>,
+    clipboard_data: Option<bool>,
+    color_scheme: Option<bool>,
+    visibility: Option<bool>,
+}
+
+impl StartupAnswers {
+    fn parse(buf: &[u8]) -> Self {
+        Self {
+            kitty_keyboard: parse_kitty_keyboard(buf),
+            mouse_pixels: parse_decrqm_1016(buf),
+            clipboard_data: parse_decrqm_5522(buf),
+            color_scheme: parse_decrqm_2031(buf),
+            visibility: parse_decrqm_2033(buf),
+        }
+    }
+}
 
 struct ColorQuery {
     colors: HostColors,
@@ -211,6 +234,8 @@ pub struct Terminal {
     color_query: Option<ColorQuery>,
     kitty_keyboard: bool,
     pixel_mouse: bool,
+    over_ssh: bool,
+    startup_answers: Option<StartupAnswers>,
 }
 
 #[derive(Default)]
@@ -291,7 +316,7 @@ impl SessionEnv {
 }
 
 impl Terminal {
-    pub fn new(wrapper: Wrapper, pixel_mouse: bool) -> io::Result<Self> {
+    pub fn new(wrapper: Wrapper, pixel_mouse: bool, over_ssh: bool) -> io::Result<Self> {
         Self::with_handle(
             TtyHandle::Stdio {
                 stdin: io::stdin(),
@@ -299,18 +324,19 @@ impl Terminal {
             },
             wrapper,
             pixel_mouse,
+            over_ssh,
         )
     }
 
-    pub fn open(tty_path: &str, wrapper: Wrapper, pixel_mouse: bool) -> io::Result<Self> {
+    pub fn open(tty_path: &str, wrapper: Wrapper, pixel_mouse: bool, over_ssh: bool) -> io::Result<Self> {
         let file = std::fs::File::options().read(true).write(true).open(tty_path)?;
-        Self::with_handle(TtyHandle::File(file), wrapper, pixel_mouse)
+        Self::with_handle(TtyHandle::File(file), wrapper, pixel_mouse, over_ssh)
     }
 
-    pub fn connect_stream(socket: &str, size: WindowSize, wrapper: Wrapper, pixel_mouse: bool) -> io::Result<Self> {
+    pub fn connect_stream(socket: &str, size: WindowSize, wrapper: Wrapper, pixel_mouse: bool, over_ssh: bool) -> io::Result<Self> {
         let stream = std::os::unix::net::UnixStream::connect(socket)
             .map_err(|e| io::Error::new(e.kind(), format!("connect {socket}: {e}")))?;
-        Self::with_handle(TtyHandle::Stream { stream, size, hung_up: false }, wrapper, pixel_mouse)
+        Self::with_handle(TtyHandle::Stream { stream, size, hung_up: false }, wrapper, pixel_mouse, over_ssh)
     }
 
     pub fn is_stream(&self) -> bool {
@@ -389,7 +415,7 @@ impl Terminal {
 
     pub fn retarget(&mut self, target: Retarget) -> io::Result<()> {
         let mut fresh = match target {
-            Retarget::Tty { path, wrapper } => Terminal::open(&path, wrapper, self.pixel_mouse)
+            Retarget::Tty { path, wrapper } => Terminal::open(&path, wrapper, self.pixel_mouse, self.over_ssh)
                 .map_err(|e| io::Error::new(e.kind(), format!("open {path}: {e}")))?,
             Retarget::Host { socket, pane, name } => Terminal::join_host(&socket, &pane, &name)?,
         };
@@ -400,7 +426,7 @@ impl Terminal {
         Ok(())
     }
 
-    fn with_handle(mut io: TtyHandle, wrapper: Wrapper, pixel_mouse: bool) -> io::Result<Self> {
+    fn with_handle(mut io: TtyHandle, wrapper: Wrapper, pixel_mouse: bool, over_ssh: bool) -> io::Result<Self> {
         let step = |name: &str, error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}"));
         let saved = if io.is_tty() {
             let saved = retry_intr(|| termios::tcgetattr(io.read_fd())).map_err(|e| step("tcgetattr", e.into()))?;
@@ -422,6 +448,10 @@ impl Terminal {
 
         let mut terminal = Self::blank(io, saved, wrapper);
         terminal.pixel_mouse = pixel_mouse;
+        terminal.over_ssh = over_ssh;
+        if over_ssh {
+            terminal.startup_answers = Some(terminal.probe_modes_over_ssh()?);
+        }
         terminal.kitty_keyboard = terminal.probe_kitty_keyboard()?;
         if !terminal.kitty_keyboard {
             terminal.io.out().write_all(b"\x1b[>4;2m")?;
@@ -449,6 +479,7 @@ impl Terminal {
             terminal.io.out().write_all(b"\x1b[?2033h")?;
             terminal.io.out().flush()?;
         }
+        terminal.startup_answers = None;
         Ok(terminal)
     }
 
@@ -478,6 +509,8 @@ impl Terminal {
             color_query: None,
             kitty_keyboard: false,
             pixel_mouse: false,
+            over_ssh: false,
+            startup_answers: None,
         }
     }
 
@@ -887,19 +920,23 @@ impl Terminal {
         if let Some(state) = &self.hosted {
             return Ok(state.colors);
         }
-        let query = Self::color_queries();
+        let mut query = Self::color_queries();
+        if self.over_ssh {
+            query.extend_from_slice(DEVICE_ATTRIBUTES_QUERY);
+        }
         self.io.out().write_all(&query)?;
         self.io.out().flush()?;
 
-        let deadline = Instant::now() + Duration::from_millis(300);
+        let deadline = Instant::now()
+            + Duration::from_millis(if self.over_ssh { SSH_PROBE_TIMEOUT_MS } else { 300 });
         let mut buf = Vec::new();
         loop {
             let replies = buf.windows(4).filter(|w| w == b"rgb:").count();
-            if replies >= 18 {
+            if replies >= 18 || (self.over_ssh && has_device_attributes(&buf)) {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait = if replies > 0 {
+            let wait = if replies > 0 && !self.over_ssh {
                 remaining.min(Duration::from_millis(60))
             } else {
                 remaining
@@ -933,31 +970,77 @@ impl Terminal {
         Ok(colors)
     }
 
+    fn probe_modes_over_ssh(&mut self) -> io::Result<StartupAnswers> {
+        let started = Instant::now();
+        let relayed = self.wrapper.relayed();
+        let out = self.io.out();
+        out.write_all(b"\x1b[?u")?;
+        if !relayed && self.pixel_mouse {
+            out.write_all(b"\x1b[?1016$p")?;
+        }
+        if !relayed {
+            out.write_all(b"\x1b[?5522$p")?;
+        }
+        out.write_all(b"\x1b[?2031$p\x1b[?2033$p")?;
+        out.write_all(DEVICE_ATTRIBUTES_QUERY)?;
+        out.flush()?;
+        let start = self.pending.len();
+        let found = self.read_report_keeping_input(SSH_PROBE_TIMEOUT_MS, |buf| {
+            has_device_attributes(buf).then(|| (StartupAnswers::parse(buf), 0..buf.len()))
+        })?;
+        let answered = found.is_some();
+        let answers = found.unwrap_or_else(|| StartupAnswers::parse(&self.pending[start..]));
+        self.pending.truncate(start);
+        pixel_core::logging::info(
+            "terminal",
+            format!(
+                "over ssh the terminal took {} ms to answer the start-up queries, device attributes {answered}",
+                started.elapsed().as_millis()
+            ),
+        );
+        Ok(answers)
+    }
+
     fn probe_kitty_keyboard(&mut self) -> io::Result<bool> {
+        if let Some(answers) = &self.startup_answers {
+            return Ok(answers.kitty_keyboard.unwrap_or(false));
+        }
         self.io.out().write_all(b"\x1b[?u")?;
         self.io.out().flush()?;
         Ok(self.read_report(150, parse_kitty_keyboard)?.unwrap_or(false))
     }
 
     fn probe_mouse_pixels(&mut self) -> io::Result<Option<bool>> {
+        if let Some(answers) = &self.startup_answers {
+            return Ok(answers.mouse_pixels);
+        }
         self.io.out().write_all(b"\x1b[?1016$p")?;
         self.io.out().flush()?;
         self.read_report(150, parse_decrqm_1016)
     }
 
     fn probe_clipboard_data(&mut self) -> io::Result<bool> {
+        if let Some(answers) = &self.startup_answers {
+            return Ok(answers.clipboard_data.unwrap_or(false));
+        }
         self.io.out().write_all(b"\x1b[?5522$p")?;
         self.io.out().flush()?;
         Ok(self.read_report(150, parse_decrqm_5522)?.unwrap_or(false))
     }
 
     fn probe_color_scheme(&mut self) -> io::Result<bool> {
+        if let Some(answers) = &self.startup_answers {
+            return Ok(answers.color_scheme.unwrap_or(false));
+        }
         self.io.out().write_all(b"\x1b[?2031$p")?;
         self.io.out().flush()?;
         Ok(self.read_report(150, parse_decrqm_2031)?.unwrap_or(false))
     }
 
     fn probe_visibility(&mut self) -> io::Result<bool> {
+        if let Some(answers) = &self.startup_answers {
+            return Ok(answers.visibility.unwrap_or(false));
+        }
         self.io.out().write_all(b"\x1b[?2033$p")?;
         self.io.out().flush()?;
         Ok(self.read_report(150, parse_decrqm_2033)?.unwrap_or(false))
@@ -1940,6 +2023,19 @@ fn parse_kitty_keyboard(buf: &[u8]) -> Option<bool> {
     None
 }
 
+fn has_device_attributes(buf: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(found) = buf[at..].windows(3).position(|w| w == b"\x1b[?") {
+        let params = at + found + 3;
+        let end = params + buf[params..].iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
+        if end > params && buf.get(end) == Some(&b'c') {
+            return true;
+        }
+        at = params;
+    }
+    false
+}
+
 fn parse_decrqm_1016(buf: &[u8]) -> Option<bool> {
     let start = buf.windows(8).position(|w| w == b"\x1b[?1016;")? + 8;
     let ps = *buf.get(start)?;
@@ -2654,7 +2750,7 @@ mod tty_tests {
     use std::io::{Read as _, Write as _};
 
     fn open(path: &str, wrapper: Wrapper) -> Terminal {
-        Terminal::open(path, wrapper, true).unwrap()
+        Terminal::open(path, wrapper, true, false).unwrap()
     }
 
 
@@ -2740,6 +2836,79 @@ mod tty_tests {
             matches!(event, Some(Event::Mouse(Mouse { x: 484, y: 328, .. }))),
             "the terminal was switched back to pixels: {event:?}"
         );
+    }
+
+    fn ssh_terminal_answering_after(master: &std::fs::File, delay: Duration, replies: &'static [u8]) {
+        let mut master = master.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut byte = [0u8; 1];
+            while master.read_exact(&mut byte).is_ok() {
+                seen.push(byte[0]);
+                if seen.ends_with(b"\x1b[c") {
+                    std::thread::sleep(delay);
+                    master.write_all(replies).unwrap();
+                    return;
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn over_ssh_the_start_up_probes_wait_for_a_slow_terminal() {
+        let (master, _slave, path) = open_pty();
+        ssh_terminal_answering_after(
+            &master,
+            Duration::from_millis(600),
+            b"\x1b[?1u\x1b[?1016;1$y\x1b[?5522;1$y\x1b[?2031;2$y\x1b[?2033;2$y\x1b[?62;4c",
+        );
+        let term = Terminal::open(&path, Wrapper::None, true, true).unwrap();
+        assert!(term.kitty_keyboard);
+        assert!(term.mouse_pixels);
+        assert!(term.clipboard_data);
+        assert!(term.color_scheme_updates);
+        assert!(term.visibility_reports);
+    }
+
+    #[test]
+    fn over_ssh_a_terminal_without_the_features_ends_the_wait_at_its_attributes() {
+        let (master, _slave, path) = open_pty();
+        ssh_terminal_answering_after(&master, Duration::ZERO, b"\x1b[?62;4c");
+        let started = Instant::now();
+        let term = Terminal::open(&path, Wrapper::None, true, true).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert!(!term.kitty_keyboard && !term.clipboard_data && !term.visibility_reports);
+        assert!(term.mouse_pixels_pending);
+    }
+
+    #[test]
+    fn over_ssh_the_colour_query_ends_at_the_attributes_reply() {
+        let (master, _slave, path) = open_pty();
+        let mut term = Terminal::open(&path, Wrapper::None, true, false).unwrap();
+        term.over_ssh = true;
+        ssh_terminal_answering_after(
+            &master,
+            Duration::from_millis(500),
+            b"\x1b]11;rgb:1111/2222/3333\x1b\\\x1b[?62;4c",
+        );
+        let started = Instant::now();
+        let colors = term.query_colors().unwrap();
+        assert_eq!(colors.background, Some([0x11, 0x22, 0x33, 0xff]));
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn a_start_up_answer_that_comes_too_late_is_not_typed() {
+        let (mut master, _slave, path) = open_pty();
+        let mut term = Terminal::open(&path, Wrapper::None, true, false).unwrap();
+        master.write_all(b"\x1b[?1u\x1b[?5522;1$y").unwrap();
+        for _ in 0..2 {
+            let event = term.poll_event(Some(Duration::from_millis(300))).unwrap();
+            assert!(
+                matches!(&event, None | Some(Event::Key(KeyEvent { key: Key::Unknown, text: None, .. }))),
+                "{event:?}"
+            );
+        }
     }
 
     fn open_pty() -> (std::fs::File, std::fs::File, String) {

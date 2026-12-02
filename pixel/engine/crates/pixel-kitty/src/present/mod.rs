@@ -249,7 +249,7 @@ pub(super) fn transparent(canvas: &Canvas, rect: Rect) -> bool {
     })
 }
 
-pub(super) fn over_ssh(env: &dyn Vars) -> bool {
+pub fn over_ssh(env: &dyn Vars) -> bool {
     ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
         .iter()
         .any(|key| env.var(key).is_some_and(|value| !value.is_empty()))
