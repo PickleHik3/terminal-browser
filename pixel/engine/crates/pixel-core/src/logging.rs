@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CAPACITY: usize = 4000;
+const EARLY_CAPACITY: usize = 200;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 const TO_MEMORY: u8 = 1;
@@ -59,15 +60,27 @@ static LOGS: Mutex<LogStore> = Mutex::new(LogStore {
 
 static FILE: Mutex<Option<LogFile>> = Mutex::new(None);
 
+// Lines logged before the first write_to_file call, which the file gets once it is opened.
+struct EarlyLines {
+    decided: bool,
+    lines: Vec<String>,
+}
+
+static EARLY: Mutex<EarlyLines> = Mutex::new(EarlyLines { decided: false, lines: Vec::new() });
+
 pub fn log(level: LogLevel, target: &'static str, message: impl Into<String>) {
     let sinks = SINKS.load(Ordering::Relaxed);
-    if sinks == 0 {
+    let early = level != LogLevel::Debug && EARLY.lock().is_ok_and(|early| !early.decided);
+    if sinks == 0 && !early {
         return;
     }
     let epoch_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
     let message = message.into();
+    if early {
+        keep_early(entry_json(epoch_ms, level, target, &message));
+    }
     if sinks & TO_FILE != 0 && level != LogLevel::Debug {
         append_to_file(&entry_json(epoch_ms, level, target, &message));
     }
@@ -85,9 +98,25 @@ pub fn keep_in_memory(on: bool) {
 
 pub fn write_to_file(path: Option<PathBuf>) {
     let opened = path.and_then(|path| LogFile::open(path).ok());
+    let early = EARLY.lock().map(|mut early| {
+        early.decided = true;
+        std::mem::take(&mut early.lines)
+    });
     set_sink(TO_FILE, opened.is_some());
     if let Ok(mut file) = FILE.lock() {
         *file = opened;
+    }
+    for line in early.iter().flatten().filter(|_| SINKS.load(Ordering::Relaxed) & TO_FILE != 0) {
+        append_to_file(line);
+    }
+}
+
+fn keep_early(line: String) {
+    if let Ok(mut early) = EARLY.lock()
+        && !early.decided
+        && early.lines.len() < EARLY_CAPACITY
+    {
+        early.lines.push(line);
     }
 }
 
@@ -209,10 +238,12 @@ mod tests {
         keep_in_memory(false);
         assert!(entries_after(0).is_empty());
 
+        info("test-early", "before the file");
         let dir = std::env::temp_dir().join(format!("pixel-log-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("engine.jsonl");
         write_to_file(Some(path.clone()));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("before the file"));
         let line = "x".repeat(1024);
         for _ in 0..(MAX_FILE_BYTES / 1024 + 8) {
             info("test-file", line.clone());
