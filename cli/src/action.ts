@@ -13,8 +13,7 @@ const DIST_ROOT = process.env.TERMINAL_BROWSER_DIST_ROOT ?? null;
 
 interface AgentTab {
   tabId: string;
-  url: string;
-  title: string;
+  targetId: string;
   active: boolean;
 }
 
@@ -87,15 +86,9 @@ function parseTabs(stdout: string): AgentTab[] {
   const rows = (parsed.data?.tabs ?? parsed.tabs ?? []) as Record<string, unknown>[];
   return rows.map((row) => ({
     tabId: String(row.tabId ?? ""),
-    url: String(row.url ?? ""),
-    title: String(row.title ?? ""),
+    targetId: String(row.targetId ?? ""),
     active: row.active === true,
   }));
-}
-
-function evalResult(stdout: string): unknown {
-  const parsed = JSON.parse(stdout) as { data?: { result?: unknown } };
-  return parsed.data?.result;
 }
 
 function agentTabs(binary: string, browser: Browser): AgentTab[] {
@@ -118,37 +111,11 @@ function agentTabs(binary: string, browser: Browser): AgentTab[] {
   return parseTabs(retry.stdout);
 }
 
-function matchTab(
-  binary: string,
-  session: string,
-  agentView: AgentTab[],
-  tab: TabTarget,
-): AgentTab {
-  if (agentView.length === 0) throw new Error("agent-browser sees no tabs on this browser");
-  const sameUrl = agentView.filter((entry) => entry.url === tab.url);
-  if (sameUrl.length === 1) return sameUrl[0];
-  const candidates = sameUrl.length > 0 ? sameUrl : agentView;
-  if (candidates.length === 1) return candidates[0];
-  if (typeof tab.timeOrigin !== "number") {
-    throw new Error(
-      `cannot tell which of ${candidates.length} tabs on ${tab.url} is terminal browser tab ${tab.id}`,
-    );
-  }
-  for (const candidate of candidates) {
-    runAgent(binary, ["--session", session, "tab", candidate.tabId]);
-    const probe = runAgent(binary, [
-      "--session",
-      session,
-      "eval",
-      "performance.timeOrigin",
-      "--json",
-    ]);
-    if (probe.status !== 0) continue;
-    try {
-      if (evalResult(probe.stdout) === tab.timeOrigin) return { ...candidate, active: true };
-    } catch {}
-  }
-  throw new Error(`could not find terminal browser tab ${tab.id} (${tab.url}) among agent-browser's tabs`);
+// agent-browser lists the pages of every browser in the profile, so only the target tells them apart.
+function matchTab(agentView: AgentTab[], tab: TabTarget): AgentTab {
+  const match = agentView.find((entry) => entry.targetId === tab.targetId);
+  if (!match) throw new Error(`agent-browser does not see terminal browser tab ${tab.id} (${tab.url}) yet`);
+  return match;
 }
 
 async function select(terminal: Terminal | null, options: ActionOptions): Promise<Selection> {
@@ -291,7 +258,7 @@ export async function actionCommand(terminal: Terminal | null, options: ActionOp
 
   const binary = agentBrowserPath();
   const session = sessionName(browser);
-  const match = matchTab(binary, session, agentTabs(binary, browser), tab);
+  const match = matchTab(agentTabs(binary, browser), tab);
   if (!match.active) {
     const switched = runAgent(binary, ["--session", session, "tab", match.tabId]);
     if (switched.status !== 0) throw new Error(`agent-browser could not switch to ${match.tabId}`);
