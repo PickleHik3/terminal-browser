@@ -28,7 +28,7 @@ pub(crate) use patched::Patched;
 const IDENTITY_PROBE_TIMEOUT_MS: u64 = 150;
 // Over ssh a reply takes a network round trip, which on a phone link can pass a second. The probe
 // asks for device attributes after the version, so it ends at the first answer either way.
-const SSH_IDENTITY_PROBE_TIMEOUT_MS: u64 = 2500;
+pub(crate) const ATTRIBUTES_TIMEOUT_MS: u64 = 2500;
 
 const FRAME_EDIT_PROBE_ID: u32 = 302;
 const FRAME_EDIT_PROBE_TIMEOUT_MS: u64 = 1200;
@@ -255,6 +255,16 @@ pub fn over_ssh(env: &dyn Vars) -> bool {
         .any(|key| env.var(key).is_some_and(|value| !value.is_empty()))
 }
 
+// A terminal that answers a device attributes query can be asked and waited for. A short fixed wait
+// misses the answers of one that is far away, or on a phone busy starting us.
+pub fn waits_for_attributes(env: &dyn Vars) -> bool {
+    over_ssh(env) || in_termux_launcher(env)
+}
+
+pub(crate) fn in_termux_launcher(env: &dyn Vars) -> bool {
+    env.var("TERM_PROGRAM").as_deref() == Some("termux-launcher")
+}
+
 // `SSH_CONNECTION` reads "client-address client-port server-address server-port"; only an ssh
 // from this same machine leaves the terminal able to open our frame files.
 pub(super) fn ssh_from_another_machine(env: &dyn Vars) -> bool {
@@ -349,7 +359,7 @@ fn ghostty_from_env(env: &dyn Vars) -> Option<Identity> {
 
 // The environment cannot say which engine answers, so it assumes the one that needs the extra delete.
 fn launcher_from_env(env: &dyn Vars) -> Option<Identity> {
-    if env.var("TERM_PROGRAM").as_deref() != Some("termux-launcher") {
+    if !in_termux_launcher(env) {
         return None;
     }
     let version = env.var("TERM_PROGRAM_VERSION").map(|v| parse_version(&v)).unwrap_or((0, 0, 0));
@@ -361,8 +371,8 @@ impl Kitty {
         if self.wrapper.relayed() {
             return Ok(Identity::Unknown);
         }
-        if over_ssh(env) {
-            return self.probe_identity_over_ssh(tty, env);
+        if waits_for_attributes(env) {
+            return self.probe_identity_until_attributes(tty, env);
         }
         if let Some(ghostty) = ghostty_from_env(env) {
             return Ok(ghostty);
@@ -377,13 +387,13 @@ impl Kitty {
         })
     }
 
-    fn probe_identity_over_ssh(&mut self, tty: &mut dyn Tty, env: &dyn Vars) -> io::Result<Identity> {
+    fn probe_identity_until_attributes(&mut self, tty: &mut dyn Tty, env: &dyn Vars) -> io::Result<Identity> {
         let started = std::time::Instant::now();
         self.io.out().write_all(b"\x1b[>0q")?;
         self.io.out().write_all(DEVICE_ATTRIBUTES_QUERY)?;
         self.io.out().flush()?;
         let mut answered = Identity::Unknown;
-        self.answers_device_attributes = tty.read_reply(SSH_IDENTITY_PROBE_TIMEOUT_MS, true, &mut |buf| {
+        self.answers_device_attributes = tty.read_reply(ATTRIBUTES_TIMEOUT_MS, true, &mut |buf| {
             let answers = find_identity_answers(buf);
             answered = answers.version.unwrap_or(Identity::Unknown);
             answers.attributes
@@ -391,7 +401,7 @@ impl Kitty {
         pixel_core::logging::info(
             "terminal",
             format!(
-                "over ssh the terminal answered as {answered:?} in {} ms, device attributes {}",
+                "the terminal answered as {answered:?} in {} ms, device attributes {}",
                 started.elapsed().as_millis(),
                 self.answers_device_attributes
             ),

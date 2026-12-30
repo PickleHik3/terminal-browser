@@ -75,7 +75,7 @@ pub enum ColorSlot {
 const COLOR_SLOT_COUNT: usize = 18;
 const COLOR_QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
 const COLOR_QUERY_IDLE: Duration = Duration::from_millis(250);
-const SSH_PROBE_TIMEOUT_MS: u64 = 2500;
+const ATTRIBUTES_TIMEOUT_MS: u64 = 2500;
 const DEVICE_ATTRIBUTES_QUERY: &[u8] = b"\x1b[c";
 
 #[derive(Default)]
@@ -234,7 +234,7 @@ pub struct Terminal {
     color_query: Option<ColorQuery>,
     kitty_keyboard: bool,
     pixel_mouse: bool,
-    over_ssh: bool,
+    waits_for_attributes: bool,
     startup_answers: Option<StartupAnswers>,
 }
 
@@ -316,7 +316,7 @@ impl SessionEnv {
 }
 
 impl Terminal {
-    pub fn new(wrapper: Wrapper, pixel_mouse: bool, over_ssh: bool) -> io::Result<Self> {
+    pub fn new(wrapper: Wrapper, pixel_mouse: bool, waits_for_attributes: bool) -> io::Result<Self> {
         Self::with_handle(
             TtyHandle::Stdio {
                 stdin: io::stdin(),
@@ -324,19 +324,19 @@ impl Terminal {
             },
             wrapper,
             pixel_mouse,
-            over_ssh,
+            waits_for_attributes,
         )
     }
 
-    pub fn open(tty_path: &str, wrapper: Wrapper, pixel_mouse: bool, over_ssh: bool) -> io::Result<Self> {
+    pub fn open(tty_path: &str, wrapper: Wrapper, pixel_mouse: bool, waits_for_attributes: bool) -> io::Result<Self> {
         let file = std::fs::File::options().read(true).write(true).open(tty_path)?;
-        Self::with_handle(TtyHandle::File(file), wrapper, pixel_mouse, over_ssh)
+        Self::with_handle(TtyHandle::File(file), wrapper, pixel_mouse, waits_for_attributes)
     }
 
-    pub fn connect_stream(socket: &str, size: WindowSize, wrapper: Wrapper, pixel_mouse: bool, over_ssh: bool) -> io::Result<Self> {
+    pub fn connect_stream(socket: &str, size: WindowSize, wrapper: Wrapper, pixel_mouse: bool, waits_for_attributes: bool) -> io::Result<Self> {
         let stream = std::os::unix::net::UnixStream::connect(socket)
             .map_err(|e| io::Error::new(e.kind(), format!("connect {socket}: {e}")))?;
-        Self::with_handle(TtyHandle::Stream { stream, size, hung_up: false }, wrapper, pixel_mouse, over_ssh)
+        Self::with_handle(TtyHandle::Stream { stream, size, hung_up: false }, wrapper, pixel_mouse, waits_for_attributes)
     }
 
     pub fn is_stream(&self) -> bool {
@@ -415,7 +415,7 @@ impl Terminal {
 
     pub fn retarget(&mut self, target: Retarget) -> io::Result<()> {
         let mut fresh = match target {
-            Retarget::Tty { path, wrapper } => Terminal::open(&path, wrapper, self.pixel_mouse, self.over_ssh)
+            Retarget::Tty { path, wrapper } => Terminal::open(&path, wrapper, self.pixel_mouse, self.waits_for_attributes)
                 .map_err(|e| io::Error::new(e.kind(), format!("open {path}: {e}")))?,
             Retarget::Host { socket, pane, name } => Terminal::join_host(&socket, &pane, &name)?,
         };
@@ -426,7 +426,7 @@ impl Terminal {
         Ok(())
     }
 
-    fn with_handle(mut io: TtyHandle, wrapper: Wrapper, pixel_mouse: bool, over_ssh: bool) -> io::Result<Self> {
+    fn with_handle(mut io: TtyHandle, wrapper: Wrapper, pixel_mouse: bool, waits_for_attributes: bool) -> io::Result<Self> {
         let step = |name: &str, error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}"));
         let saved = if io.is_tty() {
             let saved = retry_intr(|| termios::tcgetattr(io.read_fd())).map_err(|e| step("tcgetattr", e.into()))?;
@@ -448,9 +448,9 @@ impl Terminal {
 
         let mut terminal = Self::blank(io, saved, wrapper);
         terminal.pixel_mouse = pixel_mouse;
-        terminal.over_ssh = over_ssh;
-        if over_ssh {
-            terminal.startup_answers = Some(terminal.probe_modes_over_ssh()?);
+        terminal.waits_for_attributes = waits_for_attributes;
+        if waits_for_attributes {
+            terminal.startup_answers = Some(terminal.probe_modes_together()?);
         }
         terminal.kitty_keyboard = terminal.probe_kitty_keyboard()?;
         if !terminal.kitty_keyboard {
@@ -509,7 +509,7 @@ impl Terminal {
             color_query: None,
             kitty_keyboard: false,
             pixel_mouse: false,
-            over_ssh: false,
+            waits_for_attributes: false,
             startup_answers: None,
         }
     }
@@ -921,22 +921,22 @@ impl Terminal {
             return Ok(state.colors);
         }
         let mut query = Self::color_queries();
-        if self.over_ssh {
+        if self.waits_for_attributes {
             query.extend_from_slice(DEVICE_ATTRIBUTES_QUERY);
         }
         self.io.out().write_all(&query)?;
         self.io.out().flush()?;
 
         let deadline = Instant::now()
-            + Duration::from_millis(if self.over_ssh { SSH_PROBE_TIMEOUT_MS } else { 300 });
+            + Duration::from_millis(if self.waits_for_attributes { ATTRIBUTES_TIMEOUT_MS } else { 300 });
         let mut buf = Vec::new();
         loop {
             let replies = buf.windows(4).filter(|w| w == b"rgb:").count();
-            if replies >= 18 || (self.over_ssh && has_device_attributes(&buf)) {
+            if replies >= 18 || (self.waits_for_attributes && has_device_attributes(&buf)) {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait = if replies > 0 && !self.over_ssh {
+            let wait = if replies > 0 && !self.waits_for_attributes {
                 remaining.min(Duration::from_millis(60))
             } else {
                 remaining
@@ -970,7 +970,7 @@ impl Terminal {
         Ok(colors)
     }
 
-    fn probe_modes_over_ssh(&mut self) -> io::Result<StartupAnswers> {
+    fn probe_modes_together(&mut self) -> io::Result<StartupAnswers> {
         let started = Instant::now();
         let relayed = self.wrapper.relayed();
         let out = self.io.out();
@@ -985,7 +985,7 @@ impl Terminal {
         out.write_all(DEVICE_ATTRIBUTES_QUERY)?;
         out.flush()?;
         let start = self.pending.len();
-        let found = self.read_report_keeping_input(SSH_PROBE_TIMEOUT_MS, |buf| {
+        let found = self.read_report_keeping_input(ATTRIBUTES_TIMEOUT_MS, |buf| {
             has_device_attributes(buf).then(|| (StartupAnswers::parse(buf), 0..buf.len()))
         })?;
         let answered = found.is_some();
@@ -994,7 +994,7 @@ impl Terminal {
         pixel_core::logging::info(
             "terminal",
             format!(
-                "over ssh the terminal took {} ms to answer the start-up queries, device attributes {answered}",
+                "the terminal took {} ms to answer the start-up queries, device attributes {answered}",
                 started.elapsed().as_millis()
             ),
         );
@@ -2885,7 +2885,7 @@ mod tty_tests {
     fn over_ssh_the_colour_query_ends_at_the_attributes_reply() {
         let (master, _slave, path) = open_pty();
         let mut term = Terminal::open(&path, Wrapper::None, true, false).unwrap();
-        term.over_ssh = true;
+        term.waits_for_attributes = true;
         ssh_terminal_answering_after(
             &master,
             Duration::from_millis(500),
