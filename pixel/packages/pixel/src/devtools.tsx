@@ -9,7 +9,7 @@ import { RootContext, handleEntries } from "./registry";
 import type { ViewEntry } from "./registry";
 import type { Theme } from "./theme";
 import type { DevtoolsWindow } from "./web/devtools";
-import { snapToCssGrid } from "./web/types";
+import { frameSize } from "./web/types";
 import type { DevtoolsDock } from "./web/types";
 import type { WebViewHandle } from "./webview";
 
@@ -137,7 +137,7 @@ export function DevTools({ target, style, dock = "right", panel, onAction, keepF
     };
   }, [registry]);
 
-  const size = rect ? snapToCssGrid(rect.width, rect.height, scale) : null;
+  const size = rect ? frameSize(rect.width, rect.height, scale) : null;
 
   useEffect(() => {
     const entry = resolveEntry(target);

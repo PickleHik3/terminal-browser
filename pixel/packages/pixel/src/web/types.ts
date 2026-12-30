@@ -55,15 +55,25 @@ export interface SurfaceLayout {
 }
 
 export function cssSize(width: number, height: number, scale: number) {
-  return {
-    width: Math.max(1, Math.floor(width / scale)),
-    height: Math.max(1, Math.floor(height / scale)),
-  };
+  return { width: cssLength(width, scale), height: cssLength(height, scale) };
 }
 
-export function snapToCssGrid(width: number, height: number, scale: number) {
+// Chromium paints whole CSS pixels times the scale in single precision, rounded down.
+export function paintedLength(css: number, scale: number) {
+  return Math.floor(Math.fround(css * Math.fround(scale)));
+}
+
+// The most CSS pixels whose painted length fits, so a painted length gives its own CSS length back.
+function cssLength(pixels: number, scale: number) {
+  const css = Math.max(1, Math.ceil((pixels + 1) / scale) - 1);
+  return css > 1 && paintedLength(css, scale) > pixels ? css - 1 : css;
+}
+
+// The size Chromium paints a view that fits this area. Shown at any other size, a view is
+// rescaled whole on every frame.
+export function frameSize(width: number, height: number, scale: number) {
   const css = cssSize(width, height, scale);
-  return { width: Math.round(css.width * scale), height: Math.round(css.height * scale) };
+  return { width: paintedLength(css.width, scale), height: paintedLength(css.height, scale) };
 }
 
 export function damageOf(info: TextureInfo) {

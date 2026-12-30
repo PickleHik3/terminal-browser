@@ -12,7 +12,7 @@ export function presentPaint(
 ): boolean {
   if (texture) return presentTexture(surface, texture, wholeSurface);
   if (shmFrame) return presentShmFrame(surface, shmFrame, dirtyRect, wholeSurface);
-  return presentBitmap(surface, image, wholeSurface ? undefined : dirtyRect);
+  return presentBitmap(surface, image, dirtyRect, wholeSurface);
 }
 
 function presentTexture(
@@ -88,74 +88,25 @@ function scrollTreeJson(metadata: object): string | undefined {
   return JSON.stringify({ scrollTree, drawnLayers: drawnLayers ?? [] });
 }
 
-function presentBitmap(surface: Surface, image: NativeImage, dirtyRect?: Rectangle): boolean {
-  const size = image.getSize();
-  if (size.width <= 0 || size.height <= 0) return false;
-  const damage = dirtyRect && dirtyRect.width > 0 && dirtyRect.height > 0 ? dirtyRect : undefined;
-  surface.present({ bgra: image.toBitmap(), width: size.width, height: size.height, damage });
+// Copies only what changed: an offscreen image is the whole page, whatever part of it was painted.
+export function presentBitmap(
+  surface: Pick<Surface, "present" | "presentArea">,
+  image: NativeImage,
+  dirtyRect: Rectangle,
+  wholeSurface: boolean,
+): boolean {
+  const { width, height } = image.getSize();
+  if (width <= 0 || height <= 0) return false;
+  const area = wholeSurface ? null : inside(dirtyRect, width, height);
+  if (area && surface.presentArea(image.crop(area).toBitmap(), area, width, height)) return true;
+  surface.present({ bgra: image.toBitmap(), width, height, damage: area ?? undefined });
   return true;
 }
 
-function unionRect(a: Rectangle, b: Rectangle): Rectangle {
-  const x = Math.min(a.x, b.x);
-  const y = Math.min(a.y, b.y);
-  return {
-    x,
-    y,
-    width: Math.max(a.x + a.width, b.x + b.width) - x,
-    height: Math.max(a.y + a.height, b.y + b.height) - y,
-  };
-}
-
-interface PendingBitmap {
-  bgra: Buffer;
-  width: number;
-  height: number;
-  damage?: Rectangle;
-  whole: boolean;
-}
-
-export class BitmapPresenter {
-  private readonly surface: Surface;
-  private pending: PendingBitmap | null = null;
-  private scheduled = false;
-
-  constructor(surface: Surface) {
-    this.surface = surface;
-  }
-
-  push(image: NativeImage, dirtyRect: Rectangle, wholeSurface: boolean): boolean {
-    const size = image.getSize();
-    if (size.width <= 0 || size.height <= 0) return false;
-    const fresh = dirtyRect.width > 0 && dirtyRect.height > 0 ? dirtyRect : undefined;
-    const stale = this.pending;
-    const carried =
-      stale && stale.width === size.width && stale.height === size.height ? stale : null;
-    const damage = carried?.damage && fresh ? unionRect(carried.damage, fresh) : fresh;
-    this.pending = {
-      bgra: image.toBitmap(),
-      width: size.width,
-      height: size.height,
-      damage,
-      whole: wholeSurface || (carried?.whole ?? false) || (stale != null && !carried),
-    };
-    if (!this.scheduled) {
-      this.scheduled = true;
-      setImmediate(() => this.drain());
-    }
-    return true;
-  }
-
-  private drain(): void {
-    this.scheduled = false;
-    const pending = this.pending;
-    this.pending = null;
-    if (!pending) return;
-    this.surface.present({
-      bgra: pending.bgra,
-      width: pending.width,
-      height: pending.height,
-      damage: pending.whole ? undefined : pending.damage,
-    });
-  }
+function inside(rect: Rectangle, width: number, height: number): Rectangle | null {
+  const x = Math.max(0, rect.x);
+  const y = Math.max(0, rect.y);
+  const right = Math.min(width, rect.x + rect.width);
+  const bottom = Math.min(height, rect.y + rect.height);
+  return right > x && bottom > y ? { x, y, width: right - x, height: bottom - y } : null;
 }

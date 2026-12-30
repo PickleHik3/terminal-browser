@@ -6,7 +6,7 @@ import { cursorShapeFor } from "./cursor";
 import { frameRate } from "./frame-rate";
 import { PageInput } from "./input";
 import { offscreenPreferences } from "./offscreen";
-import { BitmapPresenter, presentPaint } from "./paint";
+import { presentPaint } from "./paint";
 import { colorSchemeFor, cssSize } from "./types";
 import type { SurfaceLayout } from "./types";
 
@@ -24,7 +24,6 @@ export class DevtoolsWindow {
   private visible = true;
   private focused = false;
   private wholeSurfaceNext = true;
-  private readonly bitmaps: BitmapPresenter;
   private cdpAttached = false;
   private destroyed = false;
   private pendingPanel: string | null = null;
@@ -47,7 +46,6 @@ export class DevtoolsWindow {
   ) {
     this.pageContents = pageContents;
     this.surface = surface;
-    this.bitmaps = new BitmapPresenter(surface);
     this.layout = layout;
     this.dock = dock;
     this.colorScheme = colorSchemeFor(background);
@@ -89,17 +87,14 @@ export class DevtoolsWindow {
         shmFrame?.release();
         return;
       }
-      const presented =
-        event.texture || shmFrame
-          ? presentPaint(
-              this.surface,
-              event.texture,
-              shmFrame,
-              image,
-              dirtyRect,
-              this.wholeSurfaceNext,
-            )
-          : this.bitmaps.push(image, dirtyRect, this.wholeSurfaceNext);
+      const presented = presentPaint(
+        this.surface,
+        event.texture,
+        shmFrame,
+        image,
+        dirtyRect,
+        this.wholeSurfaceNext,
+      );
       if (presented) {
         this.wholeSurfaceNext = false;
       }

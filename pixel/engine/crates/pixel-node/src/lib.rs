@@ -547,6 +547,15 @@ impl PixelEngine {
     }
 
     #[napi]
+    pub fn update_surface_area(&self, id: u32, bgra: Buffer, area: DamageRect, width: u32, height: u32) -> bool {
+        if self.captures.wants(id) || !self.surfaces.patch(id, area.into_rect(), bgra.as_ref(), width, height) {
+            return false;
+        }
+        self.waker.wake();
+        true
+    }
+
+    #[napi]
     pub fn remove_surface(&self, id: u32) {
         self.surfaces.remove(id);
         self.waker.wake();
