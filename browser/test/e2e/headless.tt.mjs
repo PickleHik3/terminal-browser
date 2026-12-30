@@ -132,6 +132,23 @@ agentTest("a question that opened before the agent came can still be answered", 
   }
 });
 
+agentTest("a question in the tab the agent has left can be answered", async ({ launch }) => {
+  const box = sandbox();
+  try {
+    const { key, action, evaluate } = await openHeadless(launch, box, [PAGE]);
+    const first = (...command) =>
+      box.cli(["action", "--browser", key, "--tab", "1", "--", ...command], { TERMINAL_BROWSER_AGENT: AGENT });
+    await evaluate("setTimeout(() => (window.answer = confirm('stay?')), 1000); 1");
+    await action("tab", "new", SECOND);
+    expect(await evaluate("1")).toBe(1);
+    await until(async () => (await first("dialog", "status")).includes("stay?"), "the first tab to ask");
+    await first("dialog", "accept");
+    expect(JSON.parse(await first("eval", "window.answer"))).toBe(true);
+  } finally {
+    await box.cleanup();
+  }
+});
+
 agentTest("attach shows the running page, and leaving it goes back to headless", async ({ launch }) => {
   const box = sandbox();
   try {

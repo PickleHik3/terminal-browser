@@ -719,9 +719,9 @@ class Session {
     });
   }
 
-  private async questionStopping(id: number): Promise<AskingPage | null> {
+  private async questionStopping(id: number) {
     const own = this.asking().find((page) => page.tab === id);
-    if (own) return own;
+    if (own) return { ...own, sure: true };
     const tab = this.tabs.get(id);
     const handle = tabHandle(tab);
     if (!tab || !handle) return null;

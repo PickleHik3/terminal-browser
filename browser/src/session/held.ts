@@ -18,17 +18,17 @@ export interface WaitingPage {
 
 /**
  * Pages of one site can share a process, and an open question in one of them stops the others. A page still
- * on its way into that process names its old one, so a loading page counts as held when it does not answer.
+ * on its way into that process names its old one, so a loading page that does not answer may be held.
  */
 export async function heldBy(
   page: WaitingPage,
   asking: AskingPage[],
   answerMs = ANSWER_MS,
-): Promise<AskingPage | null> {
+): Promise<(AskingPage & { sure: boolean }) | null> {
   const last = asking.at(-1);
   if (!last) return null;
   const sharing = asking.find((other) => other.process !== null && other.process === page.process);
-  if (sharing) return sharing;
+  if (sharing) return { ...sharing, sure: true };
   if (!page.loading) return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const silent = new Promise<boolean>((resolve) => {
@@ -40,5 +40,5 @@ export async function heldBy(
   );
   const stuck = await Promise.race([silent, answered]);
   clearTimeout(timer);
-  return stuck ? last : null;
+  return stuck ? { ...last, sure: false } : null;
 }

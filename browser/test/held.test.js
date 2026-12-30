@@ -8,7 +8,8 @@ const page = (overrides = {}) => ({ process: 20, loading: false, answers: async 
 const never = () => new Promise(() => {});
 
 test("a page is held by a question in its own process", async () => {
-  assert.equal((await heldBy(page(), [asking(10), asking(20, 2)])).tab, 2);
+  const held = await heldBy(page(), [asking(10), asking(20, 2)]);
+  assert.deepEqual([held.tab, held.sure], [2, true]);
 });
 
 test("a question in another process holds nothing, and a loaded page is not even asked", async () => {
@@ -18,8 +19,9 @@ test("a question in another process holds nothing, and a loaded page is not even
   assert.equal(await heldBy(page({ loading: true, answers }), []), null);
 });
 
-test("a loading page is held only when it does not answer", async () => {
-  assert.equal((await heldBy(page({ loading: true, answers: never }), [asking(10)], 20)).tab, 1);
+test("a loading page may be held when it does not answer", async () => {
+  const held = await heldBy(page({ loading: true, answers: never }), [asking(10)], 20);
+  assert.deepEqual([held.tab, held.sure], [1, false]);
   assert.equal(await heldBy(page({ loading: true }), [asking(10)], 20), null);
   assert.equal(await heldBy(page({ loading: true, answers: () => Promise.reject(new Error("gone")) }), [asking(10)], 20), null);
 });

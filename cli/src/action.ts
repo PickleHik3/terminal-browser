@@ -227,15 +227,19 @@ interface Question {
   tab: number;
   type: string;
   message: string;
+  sure: boolean;
 }
 
-function agentKnows(binary: string, browser: Browser, question: Question): boolean {
+// On another tab it would have to switch first, and it cannot switch to a stopped page.
+function agentCanAnswer(binary: string, browser: Browser, tab: TabTarget, question: Question): boolean {
   const session = sessionName(browser);
   if (!fs.existsSync(path.join(SOCKETS_DIR, `${session}.sock`))) return false;
   const status = runAgent(binary, ["--session", session, "dialog", "status", "--json"]);
   if (status.status !== 0) return false;
   const { data } = JSON.parse(status.stdout) as { data?: { hasDialog?: boolean; type?: string; message?: string } };
-  return data?.hasDialog === true && data.type === question.type && data.message === question.message;
+  if (!data?.hasDialog || data.type !== question.type || data.message !== question.message) return false;
+  const listing = runAgent(binary, ["--session", session, "tab", "list", "--json"]);
+  return listing.status === 0 && parseTabs(listing.stdout).some((entry) => entry.active && entry.targetId === tab.targetId);
 }
 
 // agent-browser can neither connect to a page that a question has stopped nor answer one that opened
@@ -248,15 +252,16 @@ async function handleQuestion(
   const question = (await control(browser.socket, { cmd: "question", tab: tab.id })) as Question | null;
   if (!question) return null;
   const asked = question.message && `: "${question.message}"`;
+  const accept = `accept${question.type === "prompt" ? " <text>" : ""}`;
   if (question.browser !== recordKey(browser) || question.tab !== tab.id) {
     const own = `terminal-browser action --browser ${question.browser} --tab ${question.tab} -- dialog`;
     throw new Error(
-      `tab ${tab.id} of browser ${recordKey(browser)} is stopped until a question in tab ${question.tab} of browser ${question.browser} is answered${asked}\nanswer it with: ${own} accept\n            or: ${own} dismiss`,
+      `tab ${tab.id} of browser ${recordKey(browser)} ${question.sure ? "is stopped" : "does not answer while it loads, perhaps"} until a question in tab ${question.tab} of browser ${question.browser} is answered${asked}\nanswer it with: ${own} ${accept}\n            or: ${own} dismiss`,
     );
   }
   const [command, response, text] = args.filter((arg) => !arg.startsWith("--"));
   // agent-browser would try a screenshot, which a stopped page never gives.
-  if (command !== "screenshot" && agentKnows(binary, browser, question)) return null;
+  if (command !== "screenshot" && agentCanAnswer(binary, browser, tab, question)) return null;
 
   const print = (data: object, text: string) => {
     const json = args.includes("--json");
@@ -273,7 +278,7 @@ async function handleQuestion(
     return print({ hasDialog: true, type, message }, `JavaScript ${type} dialog is open${asked}`);
   }
   throw new Error(
-    `A JavaScript ${question.type} dialog is blocking the page${asked}. Resolve it with \`dialog accept${question.type === "prompt" ? " <text>" : ""}\` or \`dialog dismiss\`, then retry.`,
+    `A JavaScript ${question.type} dialog is blocking the page${asked}. Resolve it with \`dialog ${accept}\` or \`dialog dismiss\`, then retry.`,
   );
 }
 
