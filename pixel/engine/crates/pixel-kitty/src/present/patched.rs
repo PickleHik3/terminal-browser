@@ -318,7 +318,8 @@ impl Kitty {
             }
             self.patches.tiles = tiles_for(size, &self.patches.tile_holes(), super::tile_px_for(self.identity, size));
             self.patches.opaque_shape_changed = false;
-        } else {
+        } else if !matches!(reason, Flatten::Idle) {
+            // An idle frame repeats the last one, so the tiles on the terminal are right as they are.
             for tile in &mut self.patches.tiles {
                 tile.dirty = true;
                 tile.sent = false;
@@ -391,9 +392,15 @@ mod tests {
     }
 
     fn draw(kitty: &mut Kitty, canvas: &Canvas, changed: Rect) {
-        let opaque = [OpaqueArea { surface: Some(1), rect: WHOLE }];
+        draw_page(kitty, canvas, changed, WHOLE);
+    }
+
+    fn draw_page(kitty: &mut Kitty, canvas: &Canvas, changed: Rect, page: Rect) -> Vec<u8> {
+        let opaque = [OpaqueArea { surface: Some(1), rect: page }];
         let frame = Frame { canvas, premultiplied: false, changed: &[changed], repainted: &[], opaque: &opaque, ui_over_surfaces: &[], layer: None, surfaces: None };
-        kitty.draw_patched(frame, &mut Vec::new()).unwrap();
+        let mut out = Vec::new();
+        kitty.draw_patched(frame, &mut out).unwrap();
+        out
     }
 
     fn go_quiet(kitty: &mut Kitty, canvas: &Canvas) {
@@ -434,6 +441,33 @@ mod tests {
         assert_eq!(kitty.patches.live.len(), 1, "the next blink waits");
         let due = kitty.idle_flatten_at().unwrap();
         assert!(due > Instant::now() + Duration::from_secs(2) && due < Instant::now() + Duration::from_secs(4));
+    }
+
+    #[test]
+    fn the_toolbar_around_a_quiet_page_is_still_known_and_goes_when_the_page_takes_its_place() {
+        let mut canvas = Canvas::new(WHOLE.w, WHOLE.h);
+        canvas.pixels.fill(0xff);
+        let page = Rect { x: 0, y: 8, w: WHOLE.w, h: WHOLE.h - 8 };
+        let caret = Rect { x: 20, y: 10, w: 1, h: 1 };
+        for page_takes_its_place in [true, false] {
+            let mut kitty = kitty(true);
+            draw_page(&mut kitty, &canvas, WHOLE, page);
+            let toolbar: Vec<u32> = kitty.patches.tiles.iter().filter(|t| t.sent).map(|t| t.id).collect();
+            assert!(!toolbar.is_empty());
+            for _ in 0..2 {
+                canvas.pixels[((caret.y * WHOLE.w + caret.x) * 4) as usize] ^= 0xff;
+                draw_page(&mut kitty, &canvas, caret, page);
+            }
+            go_quiet(&mut kitty, &canvas);
+            assert!(kitty.patches.live.is_empty());
+            let out = draw_page(&mut kitty, &canvas, caret, if page_takes_its_place { WHOLE } else { page });
+            for id in toolbar {
+                let delete = crate::kitty::kitty_delete_one(id);
+                let deleted = out.windows(delete.len()).any(|w| w == delete);
+                assert_eq!(deleted, page_takes_its_place, "toolbar image {id}");
+                assert!(!String::from_utf8_lossy(&out).contains(&format!(",i={id},p=")), "toolbar image {id} is sent again");
+            }
+        }
     }
 
     #[test]

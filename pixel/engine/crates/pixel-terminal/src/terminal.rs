@@ -935,7 +935,8 @@ impl Terminal {
         let mut buf = Vec::new();
         loop {
             let replies = buf.windows(4).filter(|w| w == b"rgb:").count();
-            if replies >= 18 || (waits_for_attributes && has_device_attributes(&buf)) {
+            let answered = if waits_for_attributes { has_device_attributes(&buf) } else { replies >= 18 };
+            if answered {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2919,6 +2920,24 @@ mod tty_tests {
         let colors = term.query_colors().unwrap();
         assert_eq!(colors.background, Some([0x11, 0x22, 0x33, 0xff]));
         assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn the_colour_query_takes_in_its_own_attributes_reply() {
+        let (mut master, _slave, path) = open_pty();
+        let mut term = Terminal::open(&path, Wrapper::None, true, false).unwrap();
+        term.waits_for_attributes = true;
+        let answering = std::thread::spawn(move || {
+            let colours: String = (0..18).map(|i| format!("\x1b]4;{i};rgb:1111/2222/3333\x1b\\")).collect();
+            master.write_all(colours.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            master.write_all(b"\x1b[?62;4c").unwrap();
+            master
+        });
+        term.query_colors().unwrap();
+        let _master = answering.join().unwrap();
+        let event = term.poll_event(Some(Duration::from_millis(300))).unwrap();
+        assert!(event.is_none(), "{event:?} would pass for the answer to a later question");
     }
 
     #[test]
