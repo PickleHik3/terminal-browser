@@ -5,17 +5,17 @@ mod hub;
 mod rotate;
 mod still;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 compile_error!("pixel-video plays video on macOS (AVFoundation) and Linux (openh264, in process) only");
 
 #[cfg(target_os = "macos")]
 mod avfoundation;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 
 #[cfg(target_os = "macos")]
 use avfoundation as platform;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use linux as platform;
 
 pub use hub::{Command, Event, Surfaces, Videos};
