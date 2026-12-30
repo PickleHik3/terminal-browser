@@ -138,12 +138,13 @@ agentTest("a question in the tab the agent has left can be answered", async ({ l
     const { key, action, evaluate } = await openHeadless(launch, box, [PAGE]);
     const first = (...command) =>
       box.cli(["action", "--browser", key, "--tab", "1", "--", ...command], { TERMINAL_BROWSER_AGENT: AGENT });
-    await evaluate("setTimeout(() => (window.answer = confirm('stay?')), 1000); 1");
+    await action("click", "button");
+    expect(await action("dialog", "status")).toContain("sure?");
     await action("tab", "new", SECOND);
-    expect(await evaluate("1")).toBe(1);
-    await until(async () => (await first("dialog", "status")).includes("stay?"), "the first tab to ask");
+    await until(async () => (await only(box)).tabs.some((tab) => tab.title === "second"), "the second tab to load");
+    expect(await evaluate("document.title")).toBe("second");
     await first("dialog", "accept");
-    expect(JSON.parse(await first("eval", "window.answer"))).toBe(true);
+    await until(async () => (await only(box)).tabs[0].title === "answered:true", "the first tab to get the answer");
   } finally {
     await box.cleanup();
   }
