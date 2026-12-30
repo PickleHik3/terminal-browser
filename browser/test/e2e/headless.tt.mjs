@@ -83,6 +83,24 @@ agentTest("a headless browser outlives its command and an agent can use it", asy
   }
 });
 
+agentTest("a tab that closes itself leaves the browser, and shutdown still ends it", async ({ launch }) => {
+  const box = sandbox();
+  try {
+    const { action, evaluate } = await openHeadless(launch, box, [PAGE]);
+    await action("tab", "new", SECOND);
+    await until(async () => (await only(box)).tabs.some((tab) => tab.title === "second"), "the second tab to load");
+    await evaluate("window.close()");
+    await until(async () => (await only(box)).tabs.length === 1, "the closed tab to leave the list");
+    expect(await evaluate("document.title")).toBe("headless");
+
+    const { pid } = await only(box);
+    await box.cli(["shutdown"]);
+    await until(() => !alive(pid), "the browser to quit with a page open");
+  } finally {
+    await box.cleanup();
+  }
+});
+
 agentTest("questions nobody can see do not block a headless page", async ({ launch }) => {
   const box = sandbox();
   try {

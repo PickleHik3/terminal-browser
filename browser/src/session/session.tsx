@@ -66,6 +66,7 @@ import type { ZoomDirection } from "../zoom";
 import type { RecordTarget } from "../record/recorder";
 import { RecordSession } from "../record/session";
 import type { RecordActions } from "../record/types";
+import { quitting } from "../quit";
 import { Registry } from "../registry";
 import { Chrome } from "../ui/chrome";
 import { newTabRowsFit } from "../ui/modals";
@@ -687,6 +688,7 @@ class Session {
       onPermissionRequest: (request) => this.tabActions.permissionRequest(tab.id, request),
       onPermissionCheck: (check) => this.tabActions.permissionCheck(check),
       onDialog: (request) => this.answerWithoutView(tab.id, request),
+      onClosed: () => this.tabActions.closed(tab.id),
     });
     page.setSilent(!this.root);
     return page;
@@ -907,6 +909,9 @@ class Session {
         this.tabs.activate(id);
       }
       return answer;
+    },
+    closed: (id) => {
+      if (!quitting() && !this.shuttingDown && !this.closing.has(id)) this.closeTab(id);
     },
   };
 

@@ -25,6 +25,8 @@ export interface PageHandlers {
   onPermissionRequest?(request: PermissionRequest): Promise<boolean>;
   onPermissionCheck?(check: PermissionCheck): PermissionCheckAnswer;
   onDialog?(request: DialogRequest): Promise<DialogAnswer>;
+  /** The page closed itself, as `window.close()` does. */
+  onClosed?(): void;
 }
 
 interface PageSource {
@@ -104,6 +106,7 @@ export function connectHandlers(
     request: (request) => handlers().onPermissionRequest?.(request) ?? Promise.resolve(false),
     check: (check) => handlers().onPermissionCheck?.(check) ?? false,
   };
+  host.onClosed = () => handlers().onClosed?.();
   host.onDialog = (request) => handlers().onDialog?.(request) ?? Promise.resolve(unansweredDialog(request));
 }
 

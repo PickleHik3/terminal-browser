@@ -607,6 +607,7 @@ function BrowserTabContents({
           onPermissionRequest={(request) => tabActions.permissionRequest(tab.id, request)}
           onPermissionCheck={(check) => tabActions.permissionCheck(check)}
           onDialog={(request) => tabActions.dialog(tab.id, request)}
+          onClosed={() => tabActions.closed(tab.id)}
         />
       ))}
     </>

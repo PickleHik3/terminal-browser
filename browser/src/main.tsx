@@ -9,6 +9,7 @@ import { ConfigStore, LOGS_DIR, SETTINGS_FILE, SHORTCUTS_FILE, ensureDataDir, in
 import { Telemetry } from "./telemetry";
 import type { CrashSource } from "./telemetry";
 import { appLog } from "@zenbu-labs/pixel";
+import { quit } from "./quit";
 import { claimProfile } from "./profile";
 import { registerScheme } from "./pages/scheme";
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
@@ -44,7 +45,7 @@ const crashReports = new Telemetry({
 });
 function reportAndExit(error: unknown, source: CrashSource) {
   process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`);
-  const exit = () => app.exit(1);
+  const exit = () => quit(1);
   const deadline = setTimeout(exit, CRASH_REPORT_EXIT_DEADLINE_MS);
   void crashReports.crashed(error, source).finally(() => {
     clearTimeout(deadline);

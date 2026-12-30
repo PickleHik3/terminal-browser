@@ -2,7 +2,6 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 
-import { app } from "electron";
 import type { ResumeLauncher } from "@zenbu-labs/pixel";
 
 // why is this defined in pixel store?
@@ -12,6 +11,7 @@ import { createSession } from "./session/session";
 import { pruneSessions } from "./session/resume";
 import type { HeadlessOptions, SessionHandle, ViewContext } from "./session/session";
 import { servePages } from "./pages/scheme";
+import { quit } from "./quit";
 
 // what
 const IDLE_EXIT_MS = 15_000;
@@ -42,7 +42,7 @@ export function buildStamp(): string {
 export async function runDaemon(cdpPort: number | null): Promise<void> {
   if (await socketAlive()) {
     process.stderr.write("terminal-browser daemon already running\n");
-    app.exit(3);
+    quit(3);
     return;
   }
   ensureSocketsDir();
@@ -65,7 +65,7 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
     idleTimer = setTimeout(() => {
       if (sessions.size > 0) return;
       pruneSessions();
-      app.exit(0);
+      quit(0);
     }, IDLE_EXIT_MS);
   };
   scheduleIdleExit();
@@ -77,7 +77,7 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
 
   const exitAfterAgents = (code: number, delay: number) => {
     if (sessions.size === 0) pruneSessions();
-    void stopAllAgentBrowsers().finally(() => setTimeout(() => app.exit(code), delay));
+    void stopAllAgentBrowsers().finally(() => setTimeout(() => quit(code), delay));
   };
 
   const stopEverything = (code: number) => {
@@ -120,7 +120,7 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
           if (message.build && message.build !== build) {
             reply({ ok: false, error: "stale" });
             connection.end();
-            if (sessions.size === 0) app.exit(0);
+            if (sessions.size === 0) quit(0);
             return;
           }
           const headless = message.headless ?? null;
@@ -221,7 +221,7 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
   });
   server.on("error", (error) => {
     process.stderr.write(`terminal-browser daemon socket error: ${error}\n`);
-    app.exit(1);
+    quit(1);
   });
   server.listen(DAEMON_SOCKET);
 }
