@@ -86,12 +86,16 @@ agentTest("a headless browser outlives its command and an agent can use it", asy
 agentTest("a tab that closes itself leaves the browser, and shutdown still ends it", async ({ launch }) => {
   const box = sandbox();
   try {
-    const { action, evaluate } = await openHeadless(launch, box, [PAGE]);
+    const { key, action, evaluate } = await openHeadless(launch, box, [PAGE]);
     await action("tab", "new", SECOND);
     await until(async () => (await only(box)).tabs.some((tab) => tab.title === "second"), "the second tab to load");
+    await box.cli(["action", "--browser", key, "--tab", "1", "--follow", "--", "eval", "window.open(location.href, '_blank'); 1"], {
+      TERMINAL_BROWSER_AGENT: AGENT,
+    });
+    await until(async () => (await only(box)).tabs.length === 3, "the page to open a tab");
     await evaluate("window.close()");
-    await until(async () => (await only(box)).tabs.length === 1, "the closed tab to leave the list");
-    expect(await evaluate("document.title")).toBe("headless");
+    await until(async () => (await only(box)).tabs.length === 2, "the closed tab to leave the list");
+    expect((await only(box)).tabs.find((tab) => tab.active).id).toBe(1);
 
     const { pid } = await only(box);
     await box.cli(["shutdown"]);

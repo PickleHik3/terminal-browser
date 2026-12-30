@@ -911,7 +911,10 @@ class Session {
       return answer;
     },
     closed: (id) => {
-      if (!quitting() && !this.shuttingDown && !this.closing.has(id)) this.closeTab(id);
+      if (quitting() || this.shuttingDown || this.closing.has(id)) return;
+      const opener = this.tabs.get(id)?.openerId;
+      if (opener != null && this.tabs.active?.id === id) this.tabs.activate(opener);
+      this.closeTab(id);
     },
   };
 

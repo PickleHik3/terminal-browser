@@ -17,6 +17,7 @@ export interface Tab {
   targetId: string | null;
   agentControlAt: number | null;
   devtools: boolean;
+  openerId: number | null;
 }
 
 export interface TabTarget {
@@ -122,6 +123,7 @@ export class TabManager {
       targetId: null,
       agentControlAt: null,
       devtools: false,
+      openerId: null,
       page: null,
     };
     tab.page = this.host.createPage(tab);
@@ -166,7 +168,7 @@ export class TabManager {
       if (details.url.startsWith(`${DOC_SCHEME}://`)) return "deny";
       return "popup";
     }
-    this.create(details.url, details.disposition === "foreground-tab");
+    this.create(details.url, details.disposition === "foreground-tab").openerId = id;
     this.host.onTabOpened(tab, details.url);
     return "deny";
   }
