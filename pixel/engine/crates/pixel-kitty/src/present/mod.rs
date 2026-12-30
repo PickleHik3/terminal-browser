@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use std::io;
 
-use crate::{FrameTransport, Kitty, Tty, Vars, ask};
+use crate::{Kitty, Tty, Vars, ask};
 use pixel_raster::Canvas;
 use pixel_core::surfaces::Rect;
 
@@ -22,7 +22,8 @@ mod webview;
 pub(crate) use flash::Flashes;
 pub(crate) use animation::Animation;
 pub(crate) use overlay::Overlay;
-pub(crate) use pacing::{DEVICE_ATTRIBUTES_QUERY, Pacing, find_device_attributes};
+pub use pacing::find_device_attributes;
+pub(crate) use pacing::{DEVICE_ATTRIBUTES_QUERY, Pacing};
 pub(crate) use patched::Patched;
 
 const IDENTITY_PROBE_TIMEOUT_MS: u64 = 150;
@@ -56,13 +57,27 @@ const _: () = assert!(MIN_IMAGE_COST_BYTES <= IMAGE_HEADER_BYTES + REX_IMAGE_OVE
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Identity {
     Ghostty { version: (u32, u32, u32) },
+    LibGhostty,
     Kitty { version: (u32, u32, u32) },
+    Monstar,
     Rex,
     TermuxLauncher { version: (u32, u32, u32), fast_core: bool },
     Unknown,
 }
 
 impl Identity {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Identity::Ghostty { .. } => "ghostty",
+            Identity::LibGhostty => "libghostty",
+            Identity::Kitty { .. } => "kitty",
+            Identity::Monstar => "monstar",
+            Identity::Rex => "rex",
+            Identity::TermuxLauncher { .. } => "termux-launcher",
+            Identity::Unknown => "unknown",
+        }
+    }
+
     // not sure if i want this
     fn animates_frames(self) -> bool {
         !matches!(self, Identity::Kitty { .. })
@@ -72,7 +87,7 @@ impl Identity {
     fn takes_patches(self) -> bool {
         match self {
             Identity::Ghostty { version } => version >= (1, 2, 0),
-            Identity::Kitty { .. } | Identity::Rex => true,
+            Identity::LibGhostty | Identity::Kitty { .. } | Identity::Monstar | Identity::Rex => true,
             // Measured on a phone (2026-11-30): the launcher's Fast engine composites patches in
             // its ghostty core and draws a sixth of the work of whole frames; its Standard engine
             // draws every overlaid patch as its own placement, which costs more than whole frames.
@@ -121,7 +136,10 @@ impl Identity {
     }
 
     pub(super) fn deletes_before_replace(self) -> bool {
-        matches!(self, Identity::Ghostty { .. } | Identity::TermuxLauncher { fast_core: true, .. })
+        matches!(
+            self,
+            Identity::Ghostty { .. } | Identity::LibGhostty | Identity::Monstar | Identity::TermuxLauncher { fast_core: true, .. }
+        )
     }
 
     pub(super) fn transient_images(self) -> bool {
@@ -189,10 +207,8 @@ pub(super) fn stripe_px_for(identity: Identity, stripe_px: u32, height: u32) -> 
 pub(super) fn select(
     forced: Option<&str>,
     relayed: bool,
-    transport: FrameTransport,
     identity: Identity,
     frame_edits: bool,
-    ssh: bool,
 ) -> Presenter {
     if relayed {
         return match forced.map(str::trim) {
@@ -204,8 +220,6 @@ pub(super) fn select(
         Some("full") => Presenter::Full,
         Some("animation") if frame_edits && identity.animates_frames() => Presenter::Animation,
         Some("patched") => Presenter::Patched,
-        _ if ssh && identity.takes_patches() => Presenter::Patched,
-        _ if transport == FrameTransport::Inline => Presenter::Full,
         _ if identity.takes_patches() => Presenter::Patched,
         _ => Presenter::Full,
     };
@@ -291,16 +305,13 @@ pub(super) fn ssh_from_another_machine(env: &dyn Vars) -> bool {
     }
 }
 
-pub(super) fn parse_frame_edit_reply(buf: &[u8]) -> Option<bool> {
-    let needle = format!("Gi={FRAME_EDIT_PROBE_ID}");
-    let pos = buf.windows(needle.len()).position(|w| w == needle.as_bytes())?;
-    let rest = &buf[pos + needle.len()..];
-    let semi = rest.iter().position(|&b| b == b';')?;
-    let answer = &rest[semi + 1..];
-    if answer.len() < 2 {
-        return None;
-    }
-    Some(answer.starts_with(b"OK"))
+pub(super) fn find_frame_edit_reply(buf: &[u8]) -> Option<(bool, std::ops::Range<usize>)> {
+    let needle = format!("\x1b_Gi={FRAME_EDIT_PROBE_ID}");
+    let at = buf.windows(needle.len()).position(|w| w == needle.as_bytes())?;
+    let end = at + buf[at..].windows(2).position(|w| w == b"\x1b\\")? + 2;
+    let reply = &buf[at + needle.len()..end - 2];
+    let semi = reply.iter().position(|&b| b == b';')?;
+    Some((reply[semi + 1..].starts_with(b"OK"), at..end))
 }
 
 pub(super) fn find_xtversion(buf: &[u8]) -> Option<(Identity, std::ops::Range<usize>)> {
@@ -322,7 +333,9 @@ pub(super) fn parse_xtversion(buf: &[u8]) -> Option<Identity> {
     let version = parse_version(&text[name.len()..]);
     Some(match name.as_str() {
         "ghostty" => Identity::Ghostty { version },
+        "libghostty" => Identity::LibGhostty,
         "kitty" => Identity::Kitty { version },
+        "monstar" => Identity::Monstar,
         "rex" => Identity::Rex,
         "termux-launcher" => Identity::TermuxLauncher { version, fast_core: text.contains("libghostty-vt") },
         _ => Identity::Unknown,
@@ -392,7 +405,7 @@ impl Kitty {
         self.io.out().write_all(b"\x1b[>0q")?;
         self.io.out().flush()?;
         let wait = if self.relayed_replies { crate::RELAYED_PROBE_TIMEOUT_MS } else { IDENTITY_PROBE_TIMEOUT_MS };
-        let answered = ask(tty, wait, true, find_xtversion)?.unwrap_or(Identity::Unknown);
+        let answered = ask(tty, wait, find_xtversion)?.unwrap_or(Identity::Unknown);
         Ok(match answered {
             Identity::Unknown => launcher_from_env(env).unwrap_or(Identity::Unknown),
             known => known,
@@ -405,7 +418,7 @@ impl Kitty {
         self.io.out().write_all(DEVICE_ATTRIBUTES_QUERY)?;
         self.io.out().flush()?;
         let mut answered = Identity::Unknown;
-        self.answers_device_attributes = tty.read_reply(ATTRIBUTES_TIMEOUT_MS, true, &mut |buf| {
+        self.answers_device_attributes = tty.read_reply(ATTRIBUTES_TIMEOUT_MS, &mut |buf| {
             let answers = find_identity_answers(buf);
             answered = answers.version.unwrap_or(Identity::Unknown);
             answers.attributes
@@ -427,7 +440,7 @@ impl Kitty {
     fn probe_frame_edits(&mut self, tty: &mut dyn Tty) -> io::Result<bool> {
         self.io.out().write_all(&self.wrapper.wrap(&crate::kitty::kitty_frame_edit_probe(FRAME_EDIT_PROBE_ID)))?;
         self.io.out().flush()?;
-        let reply = ask(tty, FRAME_EDIT_PROBE_TIMEOUT_MS, false, |buf| parse_frame_edit_reply(buf).map(|ok| (ok, 0..buf.len())))?;
+        let reply = ask(tty, FRAME_EDIT_PROBE_TIMEOUT_MS, find_frame_edit_reply)?;
         self.io.out().write_all(&self.wrapper.wrap(&crate::kitty::kitty_delete_one(FRAME_EDIT_PROBE_ID)))?;
         self.io.out().flush()?;
         Ok(reply.unwrap_or(false))
@@ -435,16 +448,15 @@ impl Kitty {
 
     pub(super) fn choose_present(&mut self, tty: &mut dyn Tty, env: &dyn Vars) -> io::Result<Presenter> {
         let forced = env.var("TERMINAL_BROWSER_PRESENT");
-        let ssh = over_ssh(env);
         let wants_animation = forced.as_deref().map(str::trim) == Some("animation");
         let frame_edits = wants_animation && self.probe_frame_edits(tty)?;
         if wants_animation && !frame_edits {
             pixel_core::logging::warn("terminal", "animation was asked for but this terminal does not edit frames, choosing normally");
         }
-        let chosen = select(forced.as_deref(), self.wrapper.relayed(), self.transport, self.identity, frame_edits, ssh);
+        let chosen = select(forced.as_deref(), self.wrapper.relayed(), self.identity, frame_edits);
         pixel_core::logging::info(
             "terminal",
-            format!("presenting frames as {chosen:?} (terminal {:?}, frame edits {frame_edits}, ssh {ssh}, forced {:?})", self.identity, forced),
+            format!("presenting frames as {chosen:?} (terminal {:?}, frame edits {frame_edits}, forced {:?})", self.identity, forced),
         );
         Ok(chosen)
     }
@@ -461,6 +473,10 @@ impl Kitty {
     pub(super) fn write_synchronized(&mut self, body: &[u8]) -> io::Result<usize> {
         if body.is_empty() {
             return Ok(0);
+        }
+        let cell = self.cell();
+        if let Some(model) = self.watched_screen() {
+            model.feed(body, cell);
         }
         let mut out = Vec::with_capacity(body.len() + 16 + DEVICE_ATTRIBUTES_QUERY.len());
         out.extend_from_slice(b"\x1b[?2026h");
@@ -583,6 +599,8 @@ mod tests {
             parse_xtversion(b"\x1bP>|rex 0.0.1793377904-ge6592f\x1b\\"),
             Some(Identity::Rex)
         );
+        assert_eq!(parse_xtversion(b"\x1bP>|libghostty\x1b\\"), Some(Identity::LibGhostty));
+        assert_eq!(parse_xtversion(b"\x1bP>|monstar\x1b\\"), Some(Identity::Monstar));
         assert_eq!(
             parse_xtversion(b"\x1bP>|WezTerm 20240203\x1b\\"),
             Some(Identity::Unknown)
@@ -630,73 +648,62 @@ mod tests {
         for identity in [standard, fast] {
             assert!(identity.animates_frames());
             assert!(!identity.transient_images());
-            let local = |forced, transport| select(forced, false, transport, identity, true, false);
-            assert_eq!(local(None, FrameTransport::Inline), Presenter::Full);
-            assert_eq!(local(Some("full"), FrameTransport::File), Presenter::Full);
-            assert_eq!(local(Some("patched"), FrameTransport::Inline), Presenter::Patched);
-            assert_eq!(local(Some("animation"), FrameTransport::File), Presenter::Animation);
-            assert_eq!(select(None, true, FrameTransport::File, identity, true, false), Presenter::Full);
+            let local = |forced, frame_edits| select(forced, false, identity, frame_edits);
+            assert_eq!(local(Some("full"), true), Presenter::Full);
+            assert_eq!(local(Some("patched"), true), Presenter::Patched);
+            assert_eq!(local(Some("animation"), true), Presenter::Animation);
+            assert_eq!(select(None, true, identity, true), Presenter::Full);
         }
-        assert!(fast.takes_patches());
-        assert_eq!(select(None, false, FrameTransport::File, fast, true, false), Presenter::Patched);
-        assert_eq!(select(None, false, FrameTransport::Shared, fast, true, false), Presenter::Patched);
-        assert_eq!(select(None, false, FrameTransport::Inline, fast, true, true), Presenter::Patched);
-        assert!(!standard.takes_patches());
-        assert_eq!(select(None, false, FrameTransport::File, standard, true, false), Presenter::Full);
-        assert_eq!(select(None, false, FrameTransport::Shared, standard, true, false), Presenter::Full);
-        assert_eq!(select(None, false, FrameTransport::Inline, standard, true, true), Presenter::Full);
+        assert_eq!(select(None, false, fast, true), Presenter::Patched);
+        assert_eq!(select(None, false, standard, true), Presenter::Full);
         assert!(!standard.deletes_before_replace());
         assert!(fast.deletes_before_replace());
     }
 
     #[test]
-    fn the_presenter_follows_the_terminal_the_transport_and_ssh() {
+    fn the_presenter_follows_the_terminal() {
         let ghostty = Identity::Ghostty { version: (1, 3, 1) };
         let old_ghostty = Identity::Ghostty { version: (1, 1, 3) };
         let kitty = Identity::Kitty { version: (0, 46, 0) };
-        let local = |forced, transport, identity| select(forced, false, transport, identity, true, false);
-        assert_eq!(local(None, FrameTransport::File, ghostty), Presenter::Patched);
-        assert_eq!(local(None, FrameTransport::Shared, kitty), Presenter::Patched);
-        assert_eq!(local(None, FrameTransport::File, old_ghostty), Presenter::Full);
-        assert_eq!(local(None, FrameTransport::File, Identity::Unknown), Presenter::Full);
-        assert_eq!(local(None, FrameTransport::File, Identity::Rex), Presenter::Patched);
-        assert_eq!(local(None, FrameTransport::Inline, ghostty), Presenter::Full);
-        assert_eq!(local(Some("full"), FrameTransport::File, ghostty), Presenter::Full);
-        assert_eq!(local(Some(" patched "), FrameTransport::File, Identity::Unknown), Presenter::Patched);
-        assert_eq!(local(Some("patched"), FrameTransport::Inline, ghostty), Presenter::Patched);
-        assert_eq!(local(Some("animation"), FrameTransport::Inline, kitty), Presenter::Full, "kitty never animates, even when asked");
-        assert_eq!(local(Some("animation"), FrameTransport::Shared, kitty), Presenter::Patched, "kitty never animates, even when asked");
-        assert_eq!(local(Some("animation"), FrameTransport::Inline, ghostty), Presenter::Animation);
+        let local = |forced, identity| select(forced, false, identity, true);
+        assert_eq!(local(None, ghostty), Presenter::Patched, "inline, file, shared memory and ssh alike");
+        assert_eq!(local(None, kitty), Presenter::Patched);
+        assert_eq!(local(None, old_ghostty), Presenter::Full);
+        assert_eq!(local(None, Identity::LibGhostty), Presenter::Patched);
+        assert!(Identity::LibGhostty.deletes_before_replace());
+        assert!(!Identity::LibGhostty.is_ghostty());
+        assert_eq!(local(None, Identity::Monstar), Presenter::Patched);
+        assert!(Identity::Monstar.deletes_before_replace());
+        assert!(!Identity::Monstar.is_ghostty());
+        assert_eq!(local(None, Identity::Unknown), Presenter::Full);
+        assert_eq!(local(None, Identity::Rex), Presenter::Patched);
+        assert_eq!(local(Some("full"), ghostty), Presenter::Full);
+        assert_eq!(local(Some(" patched "), Identity::Unknown), Presenter::Patched);
+        assert_eq!(local(Some("animation"), kitty), Presenter::Patched, "kitty never animates, even when asked");
+        assert_eq!(local(Some("animation"), ghostty), Presenter::Animation);
         assert_eq!(
-            select(Some("animation"), false, FrameTransport::Inline, ghostty, false, false),
-            Presenter::Full,
+            select(Some("animation"), false, ghostty, false),
+            Presenter::Patched,
             "asking for animation on a terminal that failed the probe falls back"
         );
 
-        let relayed = |forced, frame_edits| select(forced, true, FrameTransport::File, Identity::Unknown, frame_edits, false);
+        let relayed = |forced, frame_edits| select(forced, true, Identity::Unknown, frame_edits);
         assert_eq!(relayed(None, true), Presenter::Full, "through tmux whole frames unless animation is asked for");
         assert_eq!(relayed(Some("animation"), true), Presenter::Animation);
         assert_eq!(relayed(Some("animation"), false), Presenter::Full, "asked for but the probe failed");
         assert_eq!(relayed(Some("patched"), true), Presenter::Full, "patches cannot stack in placeholder cells");
         assert_eq!(relayed(Some("full"), true), Presenter::Full);
-
-        let ssh = |identity| select(None, false, FrameTransport::Inline, identity, true, true);
-        assert_eq!(ssh(ghostty), Presenter::Patched);
-        assert_eq!(ssh(old_ghostty), Presenter::Full);
-        assert_eq!(ssh(kitty), Presenter::Patched);
-        assert_eq!(ssh(Identity::Unknown), Presenter::Full);
     }
 
     #[test]
     fn the_frame_edit_probe_reply_is_read_with_or_without_a_frame_number() {
-        assert_eq!(parse_frame_edit_reply(b"\x1b_Gi=302,r=1;OK\x1b\\"), Some(true));
-        assert_eq!(parse_frame_edit_reply(b"\x1b_Gi=302;OK\x1b\\"), Some(true));
-        assert_eq!(
-            parse_frame_edit_reply(b"\x1b_Gi=302;ERROR: unimplemented action\x1b\\"),
-            Some(false)
-        );
-        assert_eq!(parse_frame_edit_reply(b"\x1b_Gi=302,r=1;O"), None);
-        assert_eq!(parse_frame_edit_reply(b"\x1b_Gi=301;OK\x1b\\"), None);
+        let answer = |buf: &[u8]| find_frame_edit_reply(buf).map(|(ok, _)| ok);
+        assert_eq!(answer(b"\x1b_Gi=302,r=1;OK\x1b\\"), Some(true));
+        assert_eq!(answer(b"\x1b_Gi=302;OK\x1b\\"), Some(true));
+        assert_eq!(answer(b"\x1b_Gi=302;ERROR: unimplemented action\x1b\\"), Some(false));
+        assert_eq!(answer(b"\x1b_Gi=302,r=1;O"), None);
+        assert_eq!(answer(b"\x1b_Gi=301;OK\x1b\\"), None);
+        assert_eq!(find_frame_edit_reply(b"ab\x1b_Gi=302;OK\x1b\\cd").map(|(_, at)| at), Some(2..15));
     }
 
     #[test]
@@ -709,4 +716,3 @@ mod tests {
         assert!(matches!(straight_pixels(&canvas, true), Cow::Owned(_)));
     }
 }
-

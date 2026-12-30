@@ -17,6 +17,17 @@ pub struct HostColors {
     pub palette: [Option<[u8; 4]>; 16],
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgramStatus {
+    pub id: Option<String>,
+    pub state: String,
+    pub kind: Option<String>,
+    pub progress: Option<u8>,
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub msg: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metrics {
     pub window: (u32, u32),
@@ -53,11 +64,16 @@ pub enum Event {
         steps: Vec<(f32, f32)>,
         mods: Mods,
     },
+    WheelBegan,
+    WheelUnconfirmed,
+    WheelConfirmed,
+    WheelRejected,
     Pinch {
         at: Option<(f32, f32)>,
         magnification: f32,
     },
     Paste(String),
+    ClipboardText(String),
     Focus(bool),
     Resize(Metrics),
     Colors(HostColors),
@@ -68,6 +84,11 @@ pub enum Event {
     ClipboardData {
         items: Vec<(String, Vec<u8>)>,
         ok: bool,
+    },
+    ClipboardPaste {
+        mimes: Vec<String>,
+        password: Option<String>,
+        primary: bool,
     },
     Message(serde_json::Value),
 }
@@ -88,7 +109,11 @@ pub trait SystemClipboard: Send + Sync {
 pub enum ClipboardRead<'a> {
     Text,
     Types,
-    Item(&'a str),
+    Item {
+        mime: &'a str,
+        password: Option<&'a str>,
+        primary: bool,
+    },
 }
 
 pub trait Backend: Any + Send {
@@ -149,6 +174,18 @@ pub trait Backend: Any + Send {
         Ok(())
     }
 
+    fn set_status(&mut self, _status: &ProgramStatus) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn report_resume(&mut self, _body: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn pointer(&self) -> crate::device::Pointer {
+        crate::device::Pointer::Precise
+    }
+
     fn set_pointer_shape(&mut self, _shape: &str) -> io::Result<()> {
         Ok(())
     }
@@ -188,5 +225,9 @@ impl dyn Backend {
 
 pub fn sleep_until(deadline: Instant) {
     crate::throttle::sleep_until(deadline)
+}
+
+pub fn wait_readable<const N: usize>(fds: [std::os::fd::BorrowedFd<'_>; N], timeout: Option<Duration>) -> io::Result<[bool; N]> {
+    crate::throttle::wait_readable(fds, timeout)
 }
 

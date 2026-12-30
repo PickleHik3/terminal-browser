@@ -3,12 +3,16 @@ export { createRoot } from "./root";
 export type { ProxySetting } from "./web/browser-session";
 export type { LoadOptions, Root, RootOptions } from "./root";
 export type { RelaunchRequest } from "./relaunch";
-export type { Instance } from "./instances";
-export { findOwner, listInstances } from "./instances";
+export type { ResumeLauncher, ResumeResult } from "./resume";
 export { WebView } from "./webview";
+export { createPage, zoomPages } from "./page";
+export type { Page, PageHandle, PageHandlers, PageOptions } from "./page";
 export { frameSize, initialWebViewState } from "./web/types";
 export { pageScaleFor } from "./web/host";
 export type {
+  DialogAnswer,
+  DialogRequest,
+  DialogType,
   DownloadProgress,
   OpenWindowDecision,
   OpenWindowPolicy,
@@ -23,7 +27,10 @@ export type {
   WebViewState,
 } from "./webview";
 export { DevTools } from "./devtools";
-export { useRect } from "./layout";
+export { useRect, type RectOptions } from "./layout";
+export { useTerminalVisible } from "./registry";
+export { Video, useVideoInfo, useVideoState, useVideoTime } from "./video";
+export type { SeekOptions, VideoFit, VideoHandle, VideoProps, VideoRange } from "./video";
 export type { Rect } from "./devtools-layout";
 export type { DevToolsProps } from "./devtools";
 export type { DevtoolsDock } from "./web/types";
@@ -41,7 +48,9 @@ export {
   Image,
   MarkedText,
   Path,
+  PasteEvent,
   Markdown,
+  MARKDOWN_LAYOUT,
   Link,
   appLog,
   useTerminalColors,
@@ -49,24 +58,33 @@ export {
   requestClipboardImage,
   requestIdle,
   highlight,
+  shader,
+  ShaderError,
   diff,
   parseMarkdown,
   prepareFonts,
   HIGHLIGHT_CAPTURES,
   Surface,
   SurfaceCapture,
+  videoInfo,
+  videoStill,
   captureFilmstrip,
   encodeRecording,
   engineLogs,
   useStore,
+  cancelable,
 } from "./react";
 export type { LogRow, LogBuffer, Idle } from "./react";
-export type { TerminalStream } from "./react/native";
+export type { TerminalStream, TrackpadHelper } from "./react/native";
 export { STREAM_ENV, STREAM_SIZE_ENV, TERMINAL_ENV, streamFromEnv, streamed, terminalFromEnv } from "./terminal/stream";
 export type {
   BoxProps,
   TextProps,
   TextSpan,
+  Shader,
+  ShaderParam,
+  ShaderParamType,
+  ShaderUse,
   InputProps,
   InputGutter,
   ImageProps,
@@ -80,6 +98,10 @@ export type {
   DragEvent,
   EventMods,
   MouseMoveEvent,
+  MouseDownEvent,
+  KeyEvent,
+  PointerHandlers,
+  PropagatingEvent,
   ScrollEvent,
   WheelEvent,
   PointerEvent,
@@ -93,29 +115,48 @@ export type {
   InputLine,
   ChangeSource,
   ContainerSelection,
+  CopyEvent,
+  CopyPart,
   SelectionPart,
   NodeHandle,
   Color,
   Edges,
+  Ellipsis,
+  Filter,
+  LinearGradient,
+  Mask,
+  MaskStop,
   InsetEdges,
   InsetValue,
+  BlendMode,
   PointerShape,
   ScrollbarStyle,
   Style,
   FontFace,
   FontFamily,
+  ProgramStatus,
   DeviceInfo,
   EngineInfo,
+  DefaultMenu,
+  DefaultMenuEntry,
   EngineKeyEvent,
   KeyMods,
   Rgba,
   TerminalColors,
   SurfaceFrame,
   SurfaceTexture,
+  StillOptions,
+  VideoInfo,
+  VideoState,
+  VideoStats,
+  VideoStill,
   CaptureStats,
   CaptureFrameMeta,
   CaptureIndex,
+  MarkdownLabels,
+  MarkdownLayout,
   MarkdownProps,
+  MarkdownShader,
   MarkdownTheme,
   LinkProps,
   MarkdownBlock,
@@ -124,3 +165,4 @@ export type {
 } from "./react";
 export { makeTheme } from "./theme";
 export type { Theme } from "./theme";
+export { CanvasTransform } from "./canvas-transform";

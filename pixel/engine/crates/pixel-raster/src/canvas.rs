@@ -1,7 +1,7 @@
 use pixel_core::surfaces::{OpaqueArea, Rect};
 use crate::glyphs::{self as system_fonts, Glyph};
 use pixel_core::{MARK_CHAR, Mark, mark_advance_at, rounded_rect_path};
-use pixel_core::text_metrics::{char_advance, columns, draws_itself, monospace_advance};
+use pixel_core::text_metrics::{char_advance, columns, draws_itself, grid_advance};
 #[cfg(test)]
 use pixel_core::text_metrics::measure_text;
 
@@ -10,19 +10,27 @@ pub struct PixelFrame<'a> {
     pub canvas: &'a Canvas,
     pub premultiplied: bool,
     pub changed: &'a [Rect],
-    pub repainted: &'a [Rect],
     pub opaque: &'a [OpaqueArea],
     pub ui_over_surfaces: &'a [Rect],
-    pub layer: Option<&'a ScrollLayer>,
+    pub layers: &'a [ScrollLayer],
     pub surfaces: Option<&'a pixel_core::surfaces::SurfaceLayout>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrollLayer {
+    pub unchanged: bool,
     pub area: Rect,
     pub origin_y: i64,
+    pub serial: u64,
+    pub moved: Option<Moved>,
     pub under: Vec<Pixels>,
     pub overlays: Vec<Overlay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    pub dy: i32,
+    pub changed: Vec<Rect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,12 +51,39 @@ fn glyph_key(font: &pixel_core::fonts::Font, ch: char, px: f32) -> GlyphKey {
     (font.id(), ch, px.to_bits())
 }
 
+fn quarter_pixel(x: f32) -> (i32, u8) {
+    let quarters = (x * 4.0).round() as i32;
+    (quarters.div_euclid(4), quarters.rem_euclid(4) as u8)
+}
+
+// Moves a glyph's coverage right by `fraction` of a pixel, spreading each column over the two pixels it now spans.
+fn shift_glyph(glyph: &Glyph, fraction: f32) -> Glyph {
+    let (width, height) = (glyph.metrics.width, glyph.metrics.height);
+    let mut pixels = vec![0u8; (width + 1) * height];
+    for row in 0..height {
+        for col in 0..=width {
+            let here = if col < width { f32::from(glyph.pixels[row * width + col]) } else { 0.0 };
+            let left = if col > 0 { f32::from(glyph.pixels[row * width + col - 1]) } else { 0.0 };
+            pixels[row * (width + 1) + col] = (here * (1.0 - fraction) + left * fraction).round() as u8;
+        }
+    }
+    let mut metrics = glyph.metrics;
+    metrics.width = width + 1;
+    Glyph { metrics, pixels, color: false }
+}
+
 fn rasterize_glyph(font: &pixel_core::fonts::Font, ch: char, px: f32) -> Glyph {
+    if ch == '\t' {
+        return rasterize_glyph(font, ' ', px);
+    }
+    if ch.is_control() {
+        return Glyph { metrics: fontdue::Metrics::default(), pixels: Vec::new(), color: false };
+    }
     if draws_itself(font, ch) {
         let (metrics, pixels) = font.rasterize(ch, px);
         return Glyph { metrics, pixels, color: false };
     }
-    let cell = monospace_advance(font, px);
+    let cell = grid_advance(font, px);
     let span = cell.map(|cell| cell * columns(ch) as f32);
     let mut glyph = borrowed_glyph(font, ch, px);
     if let (Some(span), Some(drawn)) = (span, &glyph)
@@ -90,10 +125,9 @@ fn fit_to_cells(metrics: &mut fontdue::Metrics, cell: f32, span: f32) {
 type GlyphCache = std::collections::HashMap<GlyphKey, Glyph>;
 std::thread_local! {
     static GLYPH_CACHE: std::cell::RefCell<GlyphCache> = std::cell::RefCell::new(GlyphCache::new());
+    static SHIFTED_GLYPHS: std::cell::RefCell<std::collections::HashMap<(GlyphKey, u8), std::rc::Rc<Glyph>>> = std::cell::RefCell::new(std::collections::HashMap::new());
     static SIZES_SEEN: std::cell::RefCell<std::collections::HashSet<(usize, u32)>> = std::cell::RefCell::new(std::collections::HashSet::new());
     static TO_WARM: std::cell::RefCell<Vec<(usize, f32, char)>> = const { std::cell::RefCell::new(Vec::new()) };
-    static LAST_RESAMPLE: std::cell::Cell<Option<(u32, u32, u32, u32)>> =
-        const { std::cell::Cell::new(None) };
 }
 
 fn note_size(font: &pixel_core::fonts::Font, px: f32) {
@@ -264,6 +298,12 @@ pub(crate) fn take_canvas_stats() -> (u64, u64, u64, u64) {
     })
 }
 
+fn pixel_span(start: f32, end: f32) -> (u32, u32) {
+    let first = start.round().max(0.0) as u32;
+    let last = end.round().max(0.0) as u32;
+    (first, last.saturating_sub(first))
+}
+
 fn subtract_rect(
     (fx1, fy1, fx2, fy2): (u32, u32, u32, u32),
     (hx1, hy1, hx2, hy2): (u32, u32, u32, u32),
@@ -294,6 +334,20 @@ fn solid_paint(color: [u8; 4]) -> tiny_skia::Paint<'static> {
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
     paint.anti_alias = true;
     paint
+}
+
+fn gradient_paint(x: f32, y: f32, w: f32, h: f32, gradient: &pixel_core::LinearGradient) -> Option<tiny_skia::Paint<'static>> {
+    let point = |(fx, fy): (f32, f32)| tiny_skia::Point::from_xy(x + fx * w, y + fy * h);
+    let stops = gradient
+        .stops
+        .iter()
+        .map(|&(at, c)| tiny_skia::GradientStop::new(at.clamp(0.0, 1.0), tiny_skia::Color::from_rgba8(c[0], c[1], c[2], c[3])))
+        .collect();
+    let shader = tiny_skia::LinearGradient::new(point(gradient.from), point(gradient.to), stops, tiny_skia::SpreadMode::Pad, tiny_skia::Transform::identity())?;
+    let mut paint = tiny_skia::Paint::default();
+    paint.shader = shader;
+    paint.anti_alias = true;
+    Some(paint)
 }
 
 fn blend_pixel(dst: &mut [u8], src: &[u8], alpha: u8) {
@@ -368,8 +422,28 @@ impl Canvas {
         self.clip_stack.push((x1, y1, x2, y2));
     }
 
+    // Runs `draw` clipped only by the outermost clip, the area being repainted.
+    pub(crate) fn outermost_clip(&mut self, draw: impl FnOnce(&mut Canvas)) {
+        let inner = self.clip_stack.split_off(self.clip_stack.len().min(1));
+        draw(self);
+        self.clip_stack.extend(inner);
+    }
+
     pub fn pop_clip(&mut self) {
         self.clip_stack.pop();
+    }
+
+    pub(crate) fn set_pixel(&mut self, x: i32, y: i32, premultiplied: [u8; 4]) {
+        let (cx1, cy1, cx2, cy2) = self.clip_bounds();
+        if x < cx1 as i32 || y < cy1 as i32 || x >= cx2 as i32 || y >= cy2 as i32 {
+            return;
+        }
+        let i = ((y as u32 * self.width + x as u32) * 4) as usize;
+        self.pixels[i..i + 4].copy_from_slice(&premultiplied);
+    }
+
+    pub(crate) fn reset_clips(&mut self) {
+        self.clip_stack.clear();
     }
 
     pub fn add_occluder(&mut self, x: f32, y: f32, w: f32, h: f32) -> u32 {
@@ -398,14 +472,61 @@ impl Canvas {
         inside
     }
 
-    fn clip_bounds(&self) -> (u32, u32, u32, u32) {
+    pub(crate) fn clear_area(&mut self, x: i32, y: i32, w: u32, h: u32) {
+        let x0 = x.clamp(0, self.width as i32) as u32;
+        let x1 = (x + w as i32).clamp(0, self.width as i32) as u32;
+        for row in y.max(0)..(y + h as i32).min(self.height as i32) {
+            let start = ((row as u32 * self.width + x0) * 4) as usize;
+            let end = ((row as u32 * self.width + x1) * 4) as usize;
+            self.pixels[start..end].fill(0);
+        }
+    }
+
+    // Lays `color` over the pixel like a glyph pixel with that coverage.
+    #[inline(always)]
+    pub(crate) fn cover_pixel(&mut self, x: i32, y: i32, color: [u8; 3], coverage: u8) {
+        let (cx1, cy1, cx2, cy2) = self.clip_bounds();
+        if x < cx1 as i32 || y < cy1 as i32 || x >= cx2 as i32 || y >= cy2 as i32 {
+            return;
+        }
+        let i = ((y as u32 * self.width + x as u32) * 4) as usize;
+        let c = u32::from(coverage);
+        for (dst, src) in self.pixels[i..i + 4].iter_mut().zip([color[0], color[1], color[2], 255]) {
+            *dst = ((u32::from(*dst) * (255 - c) + u32::from(src) * c) / 255) as u8;
+        }
+    }
+
+    pub(crate) fn clip_bounds(&self) -> (u32, u32, u32, u32) {
         self.clip_stack
             .last()
             .copied()
             .unwrap_or((0, 0, self.width, self.height))
     }
 
-    // weird impl, but its a fast way to fill an array to a given color without allocating memory beforehand
+    pub(crate) fn shift_rows(&mut self, rect: Rect, dy: i32) {
+        let rect = rect.clamped(self.width, self.height);
+        let stride = self.width as usize * 4;
+        let (left, right) = (rect.x as usize * 4, (rect.x + rect.w) as usize * 4);
+        let (top, rows) = (rect.y as usize, rect.h as usize);
+        if (stride - (right - left)) * 8 > stride {
+            pixel_core::parallel::move_rows(&mut self.pixels, stride, left..right, top..top + rows, dy as isize, 1 << 20);
+            return;
+        }
+        let mut beside = Vec::with_capacity(rows * (stride - (right - left)));
+        for y in top..top + rows {
+            beside.extend_from_slice(&self.pixels[y * stride..y * stride + left]);
+            beside.extend_from_slice(&self.pixels[y * stride + right..(y + 1) * stride]);
+        }
+        pixel_core::parallel::move_rows(&mut self.pixels, stride, 0..stride, top..top + rows, dy as isize, 1 << 20);
+        let mut at = 0;
+        for y in top..top + rows {
+            self.pixels[y * stride..y * stride + left].copy_from_slice(&beside[at..at + left]);
+            at += left;
+            self.pixels[y * stride + right..(y + 1) * stride].copy_from_slice(&beside[at..at + stride - right]);
+            at += stride - right;
+        }
+    }
+
     pub(crate) fn raw_copy(&self, rect: Rect) -> Pixels {
         let stride = self.width as usize * 4;
         let row_len = rect.w as usize * 4;
@@ -564,18 +685,23 @@ impl Canvas {
         face: &pixel_core::fonts::Font,
         layout: &pixel_core::fonts::Font,
         text: &str,
-        x: i32,
+        x: f32,
         baseline: i32,
         px: f32,
         color: [u8; 4],
         shear: f32,
+        marks: &[Mark],
     ) {
-        let mut pen_x = x as f32;
-        for ch in text.chars() {
-            let advance = char_advance(layout, ch, 0, px, &[]);
-            let glyph_x = pen_x + ((advance - char_advance(face, ch, 0, px, &[])) / 2.0).round();
+        let mut pen_x = x;
+        for (i, ch) in text.char_indices() {
+            let advance = pixel_core::text_metrics::advance_at(layout, text, ch, i, text.len(), px, marks);
+            if ch == MARK_CHAR {
+                pen_x += advance;
+                continue;
+            }
+            let glyph_x = pen_x + (char_advance(layout, ch, i, px, marks) - char_advance(face, ch, i, px, marks)) / 2.0;
             let mut buf = [0u8; 4];
-            self.draw_marked_sheared(face, ch.encode_utf8(&mut buf), 0..ch.len_utf8(), glyph_x as i32, baseline, px, color, &[], shear);
+            self.draw_glyphs(face, ch.encode_utf8(&mut buf), 0..ch.len_utf8(), glyph_x, baseline, px, color, &[], shear);
             pen_x += advance;
         }
     }
@@ -593,19 +719,47 @@ impl Canvas {
         marks: &[Mark],
         shear: f32,
     ) {
-        let mut pen_x = x as f32;
+        self.draw_glyphs(font, text, range, x as f32, baseline, px, color, marks, shear);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_glyphs(
+        &mut self,
+        font: &pixel_core::fonts::Font,
+        text: &str,
+        range: std::ops::Range<usize>,
+        x: f32,
+        baseline: i32,
+        px: f32,
+        color: [u8; 4],
+        marks: &[Mark],
+        shear: f32,
+    ) {
+        let mut pen_x = x;
+        let on_grid = pixel_core::text_metrics::monospace_advance(font, px).is_some();
         GLYPH_CACHE.with_borrow_mut(|cache| {
             for (i, ch) in text[range.clone()].char_indices() {
                 if ch == MARK_CHAR {
                     pen_x += mark_advance_at(marks, range.start + i);
                     continue;
                 }
-                let glyph = cache.entry(glyph_key(font, ch, px)).or_insert_with(|| {
+                let key = glyph_key(font, ch, px);
+                let glyph = cache.entry(key).or_insert_with(|| {
                     note_size(font, px);
                     rasterize_glyph(font, ch, px)
                 });
+                let next = text.get(range.start + i + ch.len_utf8()..range.end).and_then(|rest| rest.chars().next());
+                let kern = pixel_core::text_metrics::kern_after(font, ch, next, px);
+                let (whole, quarter) = if on_grid { (pen_x.round() as i32, 0) } else { quarter_pixel(pen_x) };
+                let shifted;
+                let glyph: &Glyph = if glyph.color || quarter == 0 {
+                    glyph
+                } else {
+                    shifted = SHIFTED_GLYPHS.with_borrow_mut(|shifted| shifted.entry((key, quarter)).or_insert_with(|| std::rc::Rc::new(shift_glyph(glyph, f32::from(quarter) / 4.0))).clone());
+                    &shifted
+                };
                 let metrics = glyph.metrics;
-                let glyph_x = pen_x.round() as i32 + metrics.xmin;
+                let glyph_x = if glyph.color { pen_x.round() as i32 + metrics.xmin } else { whole + metrics.xmin };
                 // ymin is the bottom edge's offset from the baseline (positive = up),
                 // so the bitmap's top row sits at baseline - height - ymin.
                 let glyph_y = baseline - metrics.height as i32 - metrics.ymin;
@@ -623,7 +777,7 @@ impl Canvas {
                         shear,
                     );
                 }
-                pen_x += metrics.advance_width;
+                pen_x += pixel_core::text_metrics::char_advance(font, ch, range.start + i, px, marks) + kern;
             }
         });
     }
@@ -689,6 +843,14 @@ impl Canvas {
 
     fn blend_rows(&mut self, x: i32, y: i32, w: usize, h: usize, mask: &[u8], color: [u8; 4]) {
         let (cx1, cy1, cx2, cy2) = self.clip_bounds();
+        let opaque = color[3] == 255;
+        let alpha = u32::from(color[3]);
+        let premultiplied = [
+            ((u32::from(color[0]) * alpha + 127) / 255) as u8,
+            ((u32::from(color[1]) * alpha + 127) / 255) as u8,
+            ((u32::from(color[2]) * alpha + 127) / 255) as u8,
+            color[3],
+        ];
         for row in 0..h {
             let py = y + row as i32;
             if py < cy1 as i32 || py >= cy2 as i32 {
@@ -704,6 +866,10 @@ impl Canvas {
                     continue;
                 }
                 let i = ((py as u32 * self.width + px as u32) * 4) as usize;
+                if !opaque {
+                    blend_covered_pixel(&mut self.pixels[i..i + 4], &premultiplied, coverage);
+                    continue;
+                }
                 for (dst, &src) in self.pixels[i..i + 4].iter_mut().zip(&color) {
                     *dst = ((u32::from(*dst) * (255 - coverage) + u32::from(src) * coverage) / 255)
                         as u8;
@@ -757,13 +923,8 @@ impl Canvas {
             }
             let mx1 = (x + strip).round().max(0.0) as u32;
             let mx2 = (x + w - strip).round().max(0.0) as u32;
-            self.fill_rect(
-                mx1,
-                y.round().max(0.0) as u32,
-                mx2.saturating_sub(mx1),
-                h.round().max(0.0) as u32,
-                color,
-            );
+            let (y1, rows) = pixel_span(y, y + h);
+            self.fill_rect(mx1, y1, mx2.saturating_sub(mx1), rows, color);
             return true;
         }
         let top = y + strip;
@@ -802,17 +963,13 @@ impl Canvas {
         let cx1 = (x + corner * 2.0).round().max(0.0) as u32;
         let cx2 = (x + w - corner * 2.0).round().max(0.0) as u32;
         if cx2 > cx1 {
-            let strip_px = strip.round().max(0.0) as u32;
-            self.fill_rect(cx1, y.round().max(0.0) as u32, cx2 - cx1, strip_px, color);
-            self.fill_rect(cx1, bottom.round().max(0.0) as u32, cx2 - cx1, strip_px, color);
+            let (y1, rows) = pixel_span(y, top);
+            self.fill_rect(cx1, y1, cx2 - cx1, rows, color);
+            let (y1, rows) = pixel_span(bottom, y + h);
+            self.fill_rect(cx1, y1, cx2 - cx1, rows, color);
         }
-        self.fill_rect(
-            x1,
-            top.round().max(0.0) as u32,
-            x2.saturating_sub(x1),
-            (bottom - top).round().max(0.0) as u32,
-            color,
-        );
+        let (y1, rows) = pixel_span(top, bottom);
+        self.fill_rect(x1, y1, x2.saturating_sub(x1), rows, color);
         true
     }
 
@@ -875,22 +1032,18 @@ impl Canvas {
             + 1.0;
         if w * h >= 65536.0 && w > corner * 2.0 + 2.0 && h > corner * 2.0 + 2.0 {
             let inset = width / 2.0;
-            let stroke_radius = radius.map(|r| (r - inset).max(0.0));
-            let clips: [(f32, f32, f32, f32); 4] = [
-                (x, y, corner, corner),
-                (x + w - corner, y, corner, corner),
-                (x + w - corner, y + h - corner, corner, corner),
-                (x, y + h - corner, corner, corner),
+            let [r0, r1, r2, r3] = radius.map(|r| (r - inset).max(0.0));
+            let (left, top, right, bottom) = (x + inset, y + inset, x + w - inset, y + h - inset);
+            let span = corner * 2.0;
+            let corners = [
+                ((x, y), (left, top), [r0, 0.0, 0.0, 0.0]),
+                ((x + w - corner, y), (right - span, top), [0.0, r1, 0.0, 0.0]),
+                ((x + w - corner, y + h - corner), (right - span, bottom - span), [0.0, 0.0, r2, 0.0]),
+                ((x, y + h - corner), (left, bottom - span), [0.0, 0.0, 0.0, r3]),
             ];
-            if let Some(path) = rounded_rect_path(
-                x + inset,
-                y + inset,
-                w - width,
-                h - width,
-                stroke_radius,
-            ) {
-                for (cx, cy, cw, ch) in clips {
-                    self.push_clip(cx, cy, cw, ch);
+            for ((cx, cy), (px, py), radius) in corners {
+                if let Some(path) = rounded_rect_path(px, py, span, span, radius) {
+                    self.push_clip(cx, cy, corner, corner);
                     self.paint_path(&path, color, Some(width));
                     self.pop_clip();
                 }
@@ -929,32 +1082,47 @@ impl Canvas {
         if self.clipped_out(x, y, w, h) || self.occluded(x, y, w, h) {
             return;
         }
-        let point = |(fx, fy): (f32, f32)| tiny_skia::Point::from_xy(x + fx * w, y + fy * h);
-        let stops = gradient
-            .stops
-            .iter()
-            .map(|&(at, c)| {
-                tiny_skia::GradientStop::new(
-                    at.clamp(0.0, 1.0),
-                    tiny_skia::Color::from_rgba8(c[0], c[1], c[2], c[3]),
-                )
-            })
-            .collect();
-        let Some(shader) = tiny_skia::LinearGradient::new(
-            point(gradient.from),
-            point(gradient.to),
-            stops,
-            tiny_skia::SpreadMode::Pad,
-            tiny_skia::Transform::identity(),
-        ) else {
+        let (Some(paint), Some(path)) = (gradient_paint(x, y, w, h, gradient), rounded_rect_path(x, y, w, h, radius)) else {
             return;
         };
-        let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
+        self.paint_path_with(&path, paint, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect_blended(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: [f32; 4],
+        fill: &pixel_core::Paint,
+        mode: pixel_core::BlendMode,
+    ) {
+        if w <= 0.0 || h <= 0.0 || self.clipped_out(x, y, w, h) || self.occluded(x, y, w, h) {
+            return;
+        }
+        let square = radius.iter().all(|r| *r < 0.5) && [x, y, w, h].iter().all(|v| (v - v.round()).abs() < 0.01);
+        if let (pixel_core::Paint::Solid(color), pixel_core::BlendMode::Source, true) = (fill, mode, square) {
+            let alpha = u32::from(color[3]);
+            let premultiplied = [
+                ((u32::from(color[0]) * alpha + 127) / 255) as u8,
+                ((u32::from(color[1]) * alpha + 127) / 255) as u8,
+                ((u32::from(color[2]) * alpha + 127) / 255) as u8,
+                color[3],
+            ];
+            let (x1, y1) = (x.round().max(0.0) as u32, y.round().max(0.0) as u32);
+            let (x2, y2) = ((x + w).round().max(0.0) as u32, (y + h).round().max(0.0) as u32);
+            return self.fill_rect(x1, y1, x2.saturating_sub(x1), y2.saturating_sub(y1), premultiplied);
+        }
+        let paint = match fill {
+            pixel_core::Paint::Solid(color) => Some(solid_paint(*color)),
+            pixel_core::Paint::Gradient(gradient) => gradient_paint(x, y, w, h, gradient),
+        };
+        let (Some(mut paint), Some(path)) = (paint, rounded_rect_path(x, y, w, h, radius)) else {
             return;
         };
-        let mut paint = tiny_skia::Paint::default();
-        paint.shader = shader;
-        paint.anti_alias = true;
+        paint.blend_mode = mode;
         self.paint_path_with(&path, paint, None);
     }
 
@@ -1183,6 +1351,21 @@ impl Canvas {
         src_h: u32,
         radius: [f32; 4],
     ) {
+        self.blit_scaled::<false>(x, y, w, h, src, src_w, src_h, radius);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn blit_scaled<const BGRA: bool>(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        radius: [f32; 4],
+    ) {
         if src_w == 0 || src_h == 0 || src.len() < src_w as usize * src_h as usize * 4 {
             return;
         }
@@ -1191,7 +1374,7 @@ impl Canvas {
         if dst_w == 0 || dst_h == 0 {
             return;
         }
-        if (dst_w, dst_h) == (src_w, src_h) {
+        if !BGRA && (dst_w, dst_h) == (src_w, src_h) {
             if let Some(image) = tiny_skia::PixmapRef::from_bytes(src, src_w, src_h) {
                 self.blit_image_rounded(x, y, image, radius);
             }
@@ -1207,18 +1390,7 @@ impl Canvas {
         if x2 <= x1 || y2 <= y1 {
             return;
         }
-        // resample?
         pixel_core::profiler::count("surface.resampled", || 1);
-        LAST_RESAMPLE.with(|last| {
-            let sizes = (src_w, src_h, dst_w, dst_h);
-            if last.get() != Some(sizes) {
-                last.set(Some(sizes));
-                pixel_core::logging::warn(
-                    "paint",
-                    format!("resampling surface {src_w}x{src_h} into {dst_w}x{dst_h}"),
-                );
-            }
-        });
         let src_stride = src_w as usize * 4;
         let dst_stride = self.width as usize * 4;
         let weight = |i: i64, origin: i64, dst_extent: u32, max: u32| {
@@ -1244,6 +1416,9 @@ impl Canvas {
                 };
                 for c in 0..4 {
                     dst[c] = ((u32::from(a[c]) * (256 - f) + u32::from(b[c]) * f + 128) >> 8) as u8;
+                }
+                if BGRA {
+                    dst.swap(0, 2);
                 }
             }
         };
@@ -1331,7 +1506,7 @@ impl Canvas {
         if cx1 == cx2 || cy1 == cy2 {
             return;
         }
-        let pad = stroke.as_ref().map_or(0.0, |s| s.width) / 2.0 + 1.0;
+        let pad = stroke.as_ref().map_or(0.0, stroke_reach) + 1.0;
         let bounds = path.bounds();
         if bounds.right() + pad <= cx1 as f32
             || bounds.bottom() + pad <= cy1 as f32
@@ -1341,41 +1516,13 @@ impl Canvas {
             return;
         }
         tally(|s| &s.paths);
-        let unclipped = (cx1, cy1, cx2, cy2) == (0, 0, self.width, self.height);
-        let inside = unclipped
-            || (bounds.left() - pad >= cx1 as f32
-                && bounds.top() - pad >= cy1 as f32
-                && bounds.right() + pad <= cx2 as f32
-                && bounds.bottom() + pad <= cy2 as f32);
-        if !inside {
+        if bounds.left() - pad < cx1 as f32 || bounds.top() - pad < cy1 as f32 || bounds.right() + pad > cx2 as f32 || bounds.bottom() + pad > cy2 as f32 {
             tally(|s| &s.paths_clipped);
-            self.paint_path_clipped(path, paint, stroke, (cx1, cy1, cx2, cy2), pad);
-            return;
         }
-        let Some(mut pixmap) =
-            tiny_skia::PixmapMut::from_bytes(&mut self.pixels, self.width, self.height)
-        else {
-            return;
-        };
-        match stroke {
-            None => pixmap.fill_path(
-                path,
-                &paint,
-                tiny_skia::FillRule::Winding,
-                tiny_skia::Transform::identity(),
-                None,
-            ),
-            Some(stroke) => pixmap.stroke_path(
-                path,
-                &paint,
-                &stroke,
-                tiny_skia::Transform::identity(),
-                None,
-            ),
-        }
+        self.paint_path_region(path, paint, stroke, (cx1, cy1, cx2, cy2), pad);
     }
 
-    fn paint_path_clipped(
+    fn paint_path_region(
         &mut self,
         path: &tiny_skia::Path,
         paint: tiny_skia::Paint<'static>,
@@ -1385,30 +1532,32 @@ impl Canvas {
     ) {
         let bounds = path.bounds();
         let (cx1, cy1, cx2, cy2) = clip;
-        let x1 = ((bounds.left() - pad).floor().max(0.0) as u32).max(cx1);
-        let y1 = ((bounds.top() - pad).floor().max(0.0) as u32).max(cy1);
-        let x2 = ((bounds.right() + pad).ceil().max(0.0) as u32).min(cx2);
-        let y2 = ((bounds.bottom() + pad).ceil().max(0.0) as u32).min(cy2);
-        if x2 <= x1 || y2 <= y1 {
+        let x1 = (bounds.left() - pad).floor().max(0.0) as u32;
+        let y1 = (bounds.top() - pad).floor().max(0.0) as u32;
+        let x2 = ((bounds.right() + pad).ceil().max(0.0) as u32).min(self.width);
+        let y2 = ((bounds.bottom() + pad).ceil().max(0.0) as u32).min(self.height);
+        let (kx1, ky1, kx2, ky2) = (x1.max(cx1), y1.max(cy1), x2.min(cx2), y2.min(cy2));
+        if kx2 <= kx1 || ky2 <= ky1 {
             return;
         }
         let (w, h) = (x2 - x1, y2 - y1);
+        let row_bytes = w as usize * 4;
+        let at = |row: u32, col: u32| ((row as usize) * self.width as usize + col as usize) * 4;
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
-        scratch.resize(w as usize * h as usize * 4, 0);
+        for row in y1..y2 {
+            scratch.extend_from_slice(&self.pixels[at(row, x1)..at(row, x1) + row_bytes]);
+        }
         if let Some(mut pixmap) = tiny_skia::PixmapMut::from_bytes(&mut scratch, w, h) {
             let shift = tiny_skia::Transform::from_translate(-(x1 as f32), -(y1 as f32));
             match stroke {
                 None => pixmap.fill_path(path, &paint, tiny_skia::FillRule::Winding, shift, None),
                 Some(stroke) => pixmap.stroke_path(path, &paint, &stroke, shift, None),
             }
-            let row_bytes = w as usize * 4;
-            for row in 0..h as usize {
-                let dst = ((y1 as usize + row) * self.width as usize + x1 as usize) * 4;
-                blend_row(
-                    &mut self.pixels[dst..dst + row_bytes],
-                    &scratch[row * row_bytes..][..row_bytes],
-                );
+            let keep = (kx2 - kx1) as usize * 4;
+            for row in ky1..ky2 {
+                let from = (row - y1) as usize * row_bytes + (kx1 - x1) as usize * 4;
+                self.pixels[at(row, kx1)..at(row, kx1) + keep].copy_from_slice(&scratch[from..from + keep]);
             }
         }
         self.scratch = scratch;
@@ -1416,9 +1565,115 @@ impl Canvas {
 }
 
 
+// Lays one row of a shader's premultiplied picture over `dst`, the canvas pixels from the picture's first column,
+// keeping to `columns` and leaving out the pixels in `skip`. A pixel `inside` marks is set back to `clear` first, so the
+// picture replaces it.
+pub(crate) fn blend_picture_row(dst: &mut [u8], line: &[u8], columns: std::ops::Range<usize>, skip: std::ops::Range<usize>, inside: Option<&[bool]>, clear: [u8; 4]) {
+    let (from, to) = (columns.start, columns.end.min(line.len() / 4));
+    for part in [from..skip.start.clamp(from, to), skip.end.clamp(from, to)..to] {
+        let dst = &mut dst[part.start * 4..part.end * 4];
+        let src = &line[part.start * 4..part.end * 4];
+        let mask = inside.map(|m| &m[part.clone()]);
+        for (k, (d, s)) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)).enumerate() {
+            let a = u32::from(s[3]);
+            if a == 255 {
+                d.copy_from_slice(s);
+                continue;
+            }
+            if mask.is_some_and(|m| m[k]) {
+                d.copy_from_slice(&clear);
+            }
+            if a == 0 && s[..3] == [0, 0, 0] {
+                continue;
+            }
+            for (dc, sc) in d.iter_mut().zip(s) {
+                *dc = (u32::from(*sc) + (u32::from(*dc) * (255 - a) + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+}
+
+fn stroke_reach(stroke: &tiny_skia::Stroke) -> f32 {
+    let miter = if stroke.line_join == tiny_skia::LineJoin::Miter { stroke.miter_limit.max(1.0) } else { 1.0 };
+    let cap = if stroke.line_cap == tiny_skia::LineCap::Square { std::f32::consts::SQRT_2 } else { 1.0 };
+    stroke.width / 2.0 * miter.max(cap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ink_center(canvas: &Canvas) -> f32 {
+        let (mut sum, mut weight) = (0.0f32, 0.0f32);
+        for (i, px) in canvas.pixels.chunks_exact(4).enumerate() {
+            let ink = f32::from(px[0]);
+            sum += ink * (i as u32 % canvas.width) as f32;
+            weight += ink;
+        }
+        sum / weight
+    }
+
+    #[test]
+    fn a_monospace_character_is_a_whole_number_of_pixels_wide_and_draws_the_same_in_every_cell() {
+        let font = pixel_core::fonts::Font::single(fontdue::Font::from_bytes(&include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf")[..], fontdue::FontSettings::default()).unwrap());
+        for px in [13.0, 17.3, 25.7576] {
+            let cell = pixel_core::text_metrics::measure_text(&font, "e", px);
+            assert_eq!(cell, cell.round(), "{px}px gives a {cell}px cell");
+            assert_eq!(pixel_core::text_metrics::measure_text(&font, "eeee", px), cell * 4.0);
+            let mut canvas = Canvas::new(200, 60);
+            canvas.draw_glyphs(&font, "eeee", 0..4, 10.3, 40, px, [255, 255, 255, 255], &[], 0.0);
+            let cell_pixels = |n: u32| -> Vec<u8> {
+                let x0 = 10 + n * cell as u32;
+                (0..60).flat_map(|y| (x0..x0 + cell as u32).map(move |x| (x, y))).map(|(x, y)| canvas.pixels[((y * 200 + x) * 4) as usize]).collect()
+            };
+            for n in 1..4 {
+                assert_eq!(cell_pixels(n), cell_pixels(0), "cell {n} at {px}px");
+            }
+        }
+    }
+
+    #[test]
+    fn a_glyph_moves_by_the_fraction_of_a_pixel_its_pen_moves() {
+        let font = pixel_core::fonts::Font::single(fontdue::Font::from_bytes(&include_bytes!("../../../assets/fonts/InterVariable.ttf")[..], fontdue::FontSettings::default()).unwrap());
+        let drawn_at = |x: f32| {
+            let mut canvas = Canvas::new(40, 40);
+            canvas.draw_glyphs(&font, "l", 0..1, x, 30, 24.0, [255, 255, 255, 255], &[], 0.0);
+            ink_center(&canvas)
+        };
+        let whole = drawn_at(10.0);
+        assert!((drawn_at(10.5) - whole - 0.5).abs() < 0.1);
+        assert!((drawn_at(10.25) - whole - 0.25).abs() < 0.1);
+        assert!((drawn_at(11.0) - whole - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_tab_draws_as_blank_space_and_other_control_characters_draw_nothing() {
+        let font = pixel_core::fonts::Font::single(
+            fontdue::Font::from_bytes(&include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf")[..], fontdue::FontSettings::default()).unwrap(),
+        );
+        let px = 16.0;
+        assert_eq!(pixel_core::text_metrics::measure_text(&font, "a\tb", px), pixel_core::text_metrics::measure_text(&font, "a b", px));
+        assert_eq!(pixel_core::text_metrics::measure_text(&font, "\r\x1b", px), 0.0);
+        assert_eq!(rasterize_glyph(&font, '\t', px).metrics.advance_width, rasterize_glyph(&font, ' ', px).metrics.advance_width);
+        for ch in ['\t', '\r', '\x1b'] {
+            let mut canvas = Canvas::new(40, 30);
+            canvas.fill([0, 0, 0, 255]);
+            canvas.draw_text(&font, &ch.to_string(), 4, 20, px, [255, 255, 255, 255]);
+            assert!(canvas.pixels.chunks_exact(4).all(|p| p[0] == 0), "{ch:?} painted pixels");
+        }
+    }
+
+    #[test]
+    fn large_fills_hanging_off_the_top_end_at_their_own_bottom_edge() {
+        for (width, height, rect_h, radius) in [(1000, 100, 74.0, 0.0), (1000, 100, 74.0, 4.0), (7000, 40, 10.0, 4.0)] {
+            let mut canvas = Canvas::new(width, height);
+            let above = rect_h - 5.0;
+            canvas.fill_rounded_rect(0.0, -above, width as f32, rect_h, [radius; 4], [9, 9, 9, 255]);
+            let row_painted = |y: u32| canvas.pixels[((y * width + width / 2) * 4) as usize] == 9;
+            assert!(row_painted(4), "{rect_h}px tall, radius {radius}: the last row on screen is filled");
+            assert!(!row_painted(5), "{rect_h}px tall, radius {radius}: nothing below the rect is filled");
+        }
+    }
 
     #[test]
     fn fills_inside_an_occluder_are_skipped_until_it_is_withdrawn() {
@@ -1464,6 +1719,20 @@ mod tests {
         );
         assert_eq!(canvas.pixels[(2 * 10 + 1) * 4], 255, "the band edge is exact");
         assert_eq!(canvas.pixels[(2 * 10 + 2) * 4], 0, "the hole edge is exact");
+    }
+
+    #[test]
+    fn zoom_samples_the_same_visible_region_from_bgra_and_rgba() {
+        let mut image = Canvas::new(3, 2);
+        let mut video = Canvas::new(3, 2);
+        let rgba = [255, 0, 0, 255, 0, 0, 255, 255];
+        let bgra = [0, 0, 255, 255, 255, 0, 0, 255];
+        image.blit_scaled_rgba(-32768.0, -16384.0, 65536.0, 32768.0, &rgba, 2, 1);
+        video.blit_scaled::<true>(-32768.0, -16384.0, 65536.0, 32768.0, &bgra, 2, 1, [0.0; 4]);
+        assert_eq!(image.pixels, video.pixels);
+        assert_eq!(&image.pixels[..4], &[128, 0, 128, 255]);
+        video.blit_scaled::<true>(-65533.0, 0.0, 65536.0, 2.0, &bgra, 2, 1, [0.0; 4]);
+        assert_eq!(&video.pixels[..4], &[0, 0, 255, 255]);
     }
 
     #[test]
@@ -1519,6 +1788,19 @@ mod tests {
         let half = &canvas.pixels[4..8];
         assert_eq!(half[0], (200 * 128 / 255) as u8);
         assert_eq!(half[3], 255);
+    }
+
+    #[test]
+    fn translucent_text_keeps_an_opaque_background_opaque() {
+        let mut canvas = Canvas::new(2, 1);
+        canvas.fill([20, 20, 20, 255]);
+        canvas.blend_mask(0, 0, 2, 1, &[255, 128], [200, 100, 50, 178], 0, 0.0);
+        let full = &canvas.pixels[0..4];
+        assert_eq!(full[3], 255);
+        assert!(full[0].abs_diff((200 * 178 / 255 + 20 * (255 - 178) / 255) as u8) <= 1);
+        let edge = &canvas.pixels[4..8];
+        assert_eq!(edge[3], 255);
+        assert!(edge[0] > 20 && edge[0] < full[0]);
     }
 
     #[test]
@@ -1671,6 +1953,39 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copied_fill_replaces_what_is_beneath_with_its_own_translucent_color() {
+        let mut canvas = Canvas::new(20, 20);
+        canvas.fill([200, 0, 0, 255]);
+        canvas.fill_rounded_rect_blended(5.0, 5.0, 10.0, 10.0, [0.0; 4], &pixel_core::Paint::Solid([0, 0, 255, 128]), pixel_core::BlendMode::Source);
+        let at = |x: usize, y: usize| canvas.pixels[(y * 20 + x) * 4..][..4].to_vec();
+        assert_eq!(at(10, 10), [0, 0, 128, 128], "the fill's own colour and alpha, premultiplied");
+        assert_eq!(at(2, 2), [200, 0, 0, 255], "pixels outside the fill are untouched");
+        let mut rounded = Canvas::new(20, 20);
+        rounded.fill([200, 0, 0, 255]);
+        rounded.fill_rounded_rect_blended(5.0, 5.0, 10.0, 10.0, [4.0; 4], &pixel_core::Paint::Solid([0, 0, 255, 128]), pixel_core::BlendMode::Source);
+        let at = |x: usize, y: usize| rounded.pixels[(y * 20 + x) * 4..][..4].to_vec();
+        assert_eq!(at(10, 10), [0, 0, 128, 128]);
+        assert_eq!(at(5, 5), [200, 0, 0, 255], "the corner outside the rounded shape keeps what was beneath");
+    }
+
+    #[test]
+    fn a_copied_rounded_fill_cut_through_its_corner_matches_the_same_rows_of_an_uncut_one() {
+        let draw = |clip: Option<(f32, f32, f32, f32)>| {
+            let mut canvas = Canvas::new(100, 80);
+            canvas.fill([30, 30, 30, 255]);
+            if let Some((x, y, w, h)) = clip {
+                canvas.push_clip(x, y, w, h);
+            }
+            canvas.fill_rounded_rect_blended(10.0, 10.0, 70.0, 60.0, [12.0; 4], &pixel_core::Paint::Solid([230, 230, 230, 40]), pixel_core::BlendMode::Source);
+            canvas
+        };
+        let uncut = draw(None);
+        let cut = draw(Some((0.0, 13.0, 100.0, 20.0)));
+        let rows = 13 * 100 * 4..33 * 100 * 4;
+        assert_eq!(cut.pixels[rows.clone()], uncut.pixels[rows]);
+    }
+
     #[test]
     fn borrowed_glyphs_follow_the_cell_grid() {
         let font = pixel_core::fonts::Font::single(fontdue::Font::from_bytes(include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf").as_slice(), fontdue::FontSettings::default()).unwrap());

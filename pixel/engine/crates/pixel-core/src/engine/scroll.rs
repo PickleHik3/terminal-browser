@@ -1,12 +1,14 @@
 use std::time::{Duration, Instant};
 
 use super::{Engine, EngineEvent};
+use crate::fonts::FontRegistry;
 use crate::input::Mods;
-use crate::scroll::Axis;
-use crate::tree::{NodeId, Tree};
+use crate::scroll::{Axis, ScrollAlign, ScrollProfile};
+use crate::tree::{Invalidation, NodeId, Tree};
 
 const PINCH_WHEEL_SCALE: f32 = 100.0;
 const GESTURE_GAP: Duration = Duration::from_millis(150);
+const LATCH_MOVE_PX: f32 = 2.0;
 const RAIL_RATIO: f32 = 2.0;
 const RAIL_DECIDE_PX: f32 = 12.0;
 
@@ -53,6 +55,32 @@ impl Rails {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct Latch {
+    targets: Vec<(Axis, usize, Option<NodeId>)>,
+    last: Option<(Instant, Option<(f32, f32)>)>,
+}
+
+impl Latch {
+    pub(super) fn target(&mut self, tree: &Tree, view: usize, point: Option<(f32, f32)>, local: (f32, f32), axis: Axis, now: Instant) -> Option<NodeId> {
+        let paused = |at: Instant| now.duration_since(at) > GESTURE_GAP;
+        let moved = |from: Option<(f32, f32)>| match (from, point) {
+            (Some(from), Some(point)) => (point.0 - from.0).abs() > LATCH_MOVE_PX || (point.1 - from.1).abs() > LATCH_MOVE_PX,
+            _ => false,
+        };
+        if self.last.is_none_or(|(at, from)| paused(at) || moved(from)) {
+            self.targets.clear();
+        }
+        self.last = Some((now, point));
+        if let Some(&(_, started, node)) = self.targets.iter().find(|&&(a, _, _)| a == axis) {
+            return node.filter(|&node| started == view && tree.scrolls(node, axis));
+        }
+        let node = tree.scroller_at(local.0, local.1, axis);
+        self.targets.push((axis, view, node));
+        node
+    }
+}
+
 pub(super) fn sideways(step: (f32, f32), mods: Mods) -> (f32, f32) {
     if mods.shift && step.0 == 0.0 { (step.1, 0.0) } else { step }
 }
@@ -83,7 +111,12 @@ impl Engine {
                 .iter()
                 .any(|&id| Axis::BOTH.iter().any(|&axis| scrolling(tree, id, axis)))
         });
-        scrolling || self.bars_animating() || self.backend.animating() || self.backend.pending_present()
+        scrolling
+            || self.shaders_running()
+            || self.select_scrolling()
+            || self.bars_animating()
+            || self.backend.animating()
+            || self.backend.pending_present()
     }
 
     pub(super) fn moving(&self) -> bool {
@@ -100,7 +133,7 @@ impl Engine {
 
     pub(super) fn bar_at(&self, view: usize, point: (f32, f32)) -> Option<(NodeId, Axis)> {
         let tree = &self.comp.views[view].tree;
-        tree.scroll_nodes().into_iter().rev().filter(|&id| !tree.inert(id)).find_map(|id| {
+        tree.scrollers_topmost_first().into_iter().filter(|&id| !tree.inert(id)).find_map(|id| {
             Axis::BOTH.into_iter().find(|&axis| {
                 tree.bar_opacity(id, axis) > 0.1
                     && tree
@@ -147,7 +180,7 @@ impl Engine {
         {
             state.position = position;
             state.set_target(position);
-            tree.mark_place();
+            tree.invalidate(id, Invalidation::Place);
             tree.touch_bar(id, axis);
         }
     }
@@ -164,9 +197,7 @@ impl Engine {
                     let engaged = self.bar_hover == Some((view, id, axis))
                         || self.bar_drag.map(|(v, d, a, _)| (v, d, a)) == Some((view, id, axis));
                     let tree = &mut self.comp.views[view].tree;
-                    if tree.step_bar(id, axis, engaged, dt, now) {
-                        tree.mark_paint();
-                    }
+                    tree.step_bar(id, axis, engaged, dt, now);
                 }
             }
         }
@@ -236,13 +267,14 @@ impl Engine {
                     max: emit.max,
                     offset_x: emit.offset_x,
                     max_x: emit.max_x,
+                    following: emit.following,
                 });
             }
         }
     }
 
-    pub fn scroll_into_view(&mut self, view: usize, id: NodeId, smooth: bool, reveal: bool) {
-        self.scroll_requests.push((view, ScrollRequest::IntoView(id), smooth, reveal));
+    pub fn scroll_into_view(&mut self, view: usize, id: NodeId, align: ScrollAlign, smooth: bool, reveal: bool) {
+        self.scroll_requests.push((view, ScrollRequest::IntoView(id, align), smooth, reveal));
     }
 
     pub fn scroll_to(&mut self, view: usize, id: NodeId, axis: Axis, offset: f32, smooth: bool, reveal: bool) {
@@ -263,25 +295,21 @@ impl Engine {
             let tree = &mut self.comp.views[view].tree;
             tree.flush_layout(fonts, base_px);
             match request {
-                ScrollRequest::IntoView(id) => {
-                    for axis in Axis::BOTH {
-                        if let Some((ancestor, at)) = scroll_ancestor_offset(tree, id, axis) {
-                            set_scroll(tree, ancestor, axis, at - base_px * 0.5, smooth, reveal);
-                        }
-                    }
-                }
-                ScrollRequest::To(id, axis, offset) => set_scroll(tree, id, axis, offset, smooth, reveal),
+                ScrollRequest::IntoView(id, align) => scroll_into_view(tree, fonts, base_px, id, align, smooth, reveal),
+                ScrollRequest::To(id, axis, offset) => scroll_to(tree, fonts, base_px, id, axis, offset, smooth, reveal),
                 ScrollRequest::By(id, axis, delta) => scroll_by(tree, id, axis, delta, reveal),
             }
         }
     }
 
     pub(super) fn pinch(&mut self, at: Option<(f32, f32)>, magnification: f32, out: &mut Vec<EngineEvent>) {
+        self.flush_active_layouts();
         let point = self.pointer_or_center(at);
         let view = self.comp.view_at(point.0);
         self.mark_scroll(view);
         let local = self.comp.to_local(view, point);
-        self.emit_wheel(
+        self.dispatch_wheel(
+            crate::backend::Event::Pinch { at, magnification },
             view,
             local,
             0.0,
@@ -305,12 +333,14 @@ impl Engine {
         if steps.is_empty() {
             return;
         }
+        self.flush_active_layouts();
         let point = self.pointer_or_center(at);
         let view = self.comp.view_at(point.0);
         self.mark_scroll(view);
         let local = self.comp.to_local(view, point);
         let delta = steps.iter().fold((0.0, 0.0), |sum, step| (sum.0 + step.0, sum.1 + step.1));
-        if self.emit_wheel(view, local, delta.0, delta.1, true, mods, out) {
+        let event = crate::backend::Event::Wheel { at, steps: steps.to_vec(), mods };
+        if !self.dispatch_wheel(event, view, local, delta.0, delta.1, true, mods, out) {
             return;
         }
         let now = Instant::now();
@@ -320,12 +350,18 @@ impl Engine {
             if deltas.is_empty() {
                 continue;
             }
-            let tree = &mut self.comp.views[view].tree;
-            let Some(node) = tree.scroller_at(local.0, local.1, axis) else {
+            let Some(node) = self.latch.target(&self.comp.views[view].tree, view, None, local, axis, now) else {
                 continue;
             };
+            let tree = &mut self.comp.views[view].tree;
             let max = tree.scroll_max(node, axis);
             let mut moved = false;
+            if let Some(started) = &mut self.unconfirmed_scroll
+                && !started.iter().any(|&(v, n, a, _)| (v, n, a) == (view, node, axis))
+                && let Some(state) = tree.scroll_state(node, axis)
+            {
+                started.push((view, node, axis, state.position));
+            }
             if let Some(state) = tree.scroll_state_mut(node, axis) {
                 for delta in deltas {
                     let next = (state.position + delta).clamp(0.0, max);
@@ -337,22 +373,33 @@ impl Engine {
                 }
             }
             if moved {
-                tree.mark_place();
+                tree.invalidate(node, Invalidation::Place);
             }
             tree.touch_bar(node, axis);
         }
     }
 
-    pub(super) fn wheel_tick(&mut self, view: usize, local: (f32, f32), axis: Axis, delta: f32) {
-        let tree = &mut self.comp.views[view].tree;
-        let Some(node) = tree.scroller_at(local.0, local.1, axis) else {
+    pub(super) fn undo_unconfirmed_scroll(&mut self) {
+        let Some(started) = self.unconfirmed_scroll.take() else { return };
+        for (view, node, axis, position) in started {
+            let Some(tree) = self.comp.views.get_mut(view).map(|v| &mut v.tree) else { continue };
+            let max = tree.scroll_max(node, axis);
+            if let Some(state) = tree.scroll_state_mut(node, axis) {
+                let back = position.clamp(0.0, max);
+                state.position = back;
+                state.set_target(back);
+                tree.invalidate(node, Invalidation::Place);
+            }
+        }
+    }
+
+    pub(super) fn wheel_tick(&mut self, view: usize, point: (f32, f32), local: (f32, f32), axis: Axis, delta: f32) {
+        let Some(node) = self.latch.target(&self.comp.views[view].tree, view, Some(point), local, axis, Instant::now()) else {
             return;
         };
-        let max = tree.scroll_max(node, axis);
+        let tree = &mut self.comp.views[view].tree;
         let profile = self.profile.clone();
-        if let Some(state) = tree.scroll_state_mut(node, axis) {
-            state.tick(profile.as_ref(), delta, max);
-        }
+        tick_scroll(tree, node, axis, profile.as_ref(), delta);
     }
 
     fn pointer_or_center(&self, at: Option<(f32, f32)>) -> (f32, f32) {
@@ -376,7 +423,7 @@ impl Engine {
                         && state.step(profile.as_ref(), dt, max)
                     {
                         let reveal = state.reveal;
-                        tree.mark_place();
+                        tree.invalidate(id, Invalidation::Place);
                         if reveal {
                             tree.touch_bar(id, axis);
                         }
@@ -389,9 +436,44 @@ impl Engine {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ScrollRequest {
-    IntoView(NodeId),
+    IntoView(NodeId, ScrollAlign),
     To(NodeId, Axis, f32),
     By(NodeId, Axis, f32),
+}
+
+fn scroll_into_view(tree: &mut Tree, fonts: &mut FontRegistry, base_px: f32, id: NodeId, align: ScrollAlign, smooth: bool, reveal: bool) {
+    let mut row = id;
+    while let Some(list) = tree.parent(row) {
+        if tree.measure_rows_around(list, row, fonts) {
+            tree.flush_layout(fonts, base_px);
+        }
+        row = list;
+    }
+    for axis in Axis::BOTH {
+        let Some((ancestor, at)) = scroll_ancestor_offset(tree, id, axis) else { continue };
+        let offset = match align {
+            ScrollAlign::Start => at - base_px * 0.5,
+            ScrollAlign::Nearest => {
+                let (view, size) = (along(axis, tree.laid_out_size(ancestor)), along(axis, tree.laid_out_size(id)));
+                let from = tree.scroll_state(ancestor, axis).map_or(0.0, |state| state.target);
+                if at < from || size > view { at } else { from.max(at + size - view) }
+            }
+        };
+        set_scroll(tree, ancestor, axis, offset, smooth, reveal);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scroll_to(tree: &mut Tree, fonts: &mut FontRegistry, base_px: f32, id: NodeId, axis: Axis, offset: f32, smooth: bool, reveal: bool) {
+    let to_end = axis == Axis::Y && offset >= tree.scroll_max(id, axis);
+    if to_end
+        && let Some(last) = tree.last_row(id)
+        && tree.measure_rows_around(id, last, fonts)
+    {
+        tree.flush_layout(fonts, base_px);
+    }
+    let offset = if to_end { tree.scroll_max(id, axis) } else { offset };
+    set_scroll(tree, id, axis, offset, smooth, reveal);
 }
 
 fn scroll_ancestor_offset(tree: &Tree, id: NodeId, axis: Axis) -> Option<(NodeId, f32)> {
@@ -409,6 +491,17 @@ fn scroll_ancestor_offset(tree: &Tree, id: NodeId, axis: Axis) -> Option<(NodeId
     None
 }
 
+fn tick_scroll(tree: &mut Tree, id: NodeId, axis: Axis, profile: &dyn ScrollProfile, delta: f32) {
+    let max = tree.scroll_max(id, axis);
+    if let Some(state) = tree.scroll_state_mut(id, axis) {
+        let before = state.position;
+        state.tick(profile, delta, max);
+        if state.position != before {
+            tree.invalidate(id, Invalidation::Place);
+        }
+    }
+}
+
 fn scroll_by(tree: &mut Tree, id: NodeId, axis: Axis, delta: f32, reveal: bool) {
     if let Some(position) = tree.scroll_state(id, axis).map(|state| state.position) {
         set_scroll(tree, id, axis, position + delta, false, reveal);
@@ -424,14 +517,14 @@ fn set_scroll(tree: &mut Tree, id: NodeId, axis: Axis, offset: f32, smooth: bool
         if smooth {
             if (offset - state.position).abs() > view {
                 state.position = offset - view.copysign(offset - state.position);
-                tree.mark_place();
+                tree.invalidate(id, Invalidation::Place);
             }
             let Some(state) = tree.scroll_state_mut(id, axis) else { return };
             state.set_target(offset);
         } else {
             state.position = offset;
             state.set_target(offset);
-            tree.mark_place();
+            tree.invalidate(id, Invalidation::Place);
         }
         if reveal && moves {
             tree.touch_bar(id, axis);
@@ -443,7 +536,84 @@ fn set_scroll(tree: &mut Tree, id: NodeId, axis: Axis, offset: f32, smooth: bool
 mod tests {
     use super::*;
     use crate::desc::Desc;
-    use crate::style::{Dimension, Layout, Overflow, Style};
+    use crate::style::{Dimension, Inset, Layout, Overflow, Position, Style};
+
+    fn uneven_list(heights: &[f32]) -> (Tree, FontRegistry, NodeId) {
+        let mut tree = Tree::new((40.0, 100.0));
+        let row = |(i, &height): (usize, &f32)| Desc { style: Style { height: Dimension::Px(height), ..Style::default() }, key: Some(format!("row{i}")), ..Desc::default() };
+        tree.reconcile(Desc {
+            children: vec![Desc {
+                style: Style { width: Dimension::Px(40.0), height: Dimension::Px(100.0), overflow: Overflow::Scroll, layout: Layout::List, gap: 3.0, ..Style::default() },
+                key: Some("list".into()),
+                children: heights.iter().enumerate().map(row).collect(),
+                ..Desc::default()
+            }],
+            ..Desc::default()
+        });
+        let mut fonts = FontRegistry::bundled();
+        tree.flush_layout(&mut fonts, 16.0);
+        let list = tree.find("list").unwrap();
+        (tree, fonts, list)
+    }
+
+    fn uneven_heights() -> Vec<f32> {
+        (0..200).map(|i| if i < 100 { 10.0 } else { 20.0 + (i * 37 % 70) as f32 }).collect()
+    }
+
+    fn shown_at(tree: &Tree, list: NodeId, row: usize) -> (f32, f32) {
+        let id = tree.find(&format!("row{row}")).unwrap();
+        let top = tree.content_y(id, list).unwrap() - tree.scroll_state(list, Axis::Y).unwrap().position;
+        (top, top + tree.rect(id).unwrap().h)
+    }
+
+    fn measure_everything(tree: &mut Tree, fonts: &mut FontRegistry) {
+        while tree.rows_pending() {
+            tree.catch_up_rows(fonts, Instant::now() + Duration::from_millis(50));
+            tree.flush_layout(fonts, 16.0);
+        }
+    }
+
+    #[test]
+    fn scrolling_past_the_end_of_a_list_with_unmeasured_rows_lands_on_the_last_row() {
+        let (mut tree, mut fonts, list) = uneven_list(&uneven_heights());
+        assert!(tree.rows_pending());
+        scroll_to(&mut tree, &mut fonts, 16.0, list, Axis::Y, 1e9, false, false);
+        tree.flush_layout(&mut fonts, 16.0);
+        assert_eq!(shown_at(&tree, list, 199).1, 100.0);
+        measure_everything(&mut tree, &mut fonts);
+        assert_eq!(shown_at(&tree, list, 199).1, 100.0, "measuring the other rows does not move it");
+    }
+
+    #[test]
+    fn scrolling_a_row_into_view_lands_on_it_before_the_rows_above_are_measured() {
+        for row in [0, 1, 40, 99, 100, 101, 150, 198, 199] {
+            for align in [ScrollAlign::Start, ScrollAlign::Nearest] {
+                let (mut tree, mut fonts, list) = uneven_list(&uneven_heights());
+                let id = tree.find(&format!("row{row}")).unwrap();
+                scroll_into_view(&mut tree, &mut fonts, 16.0, id, align, false, false);
+                tree.flush_layout(&mut fonts, 16.0);
+                let (top, bottom) = shown_at(&tree, list, row);
+                assert!(top >= -0.01 && bottom <= 100.01, "row {row} {align:?} shown at {top}..{bottom}");
+                measure_everything(&mut tree, &mut fonts);
+                let (after, _) = shown_at(&tree, list, row);
+                assert!((after - top).abs() < 0.01, "row {row} {align:?} moved from {top} to {after}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_nearest_alignment_moves_only_as_far_as_needed() {
+        let (mut tree, mut fonts, list) = uneven_list(&[20.0; 50]);
+        let mut reveal = |tree: &mut Tree, row: usize| {
+            let id = tree.find(&format!("row{row}")).unwrap();
+            scroll_into_view(tree, &mut fonts, 16.0, id, ScrollAlign::Nearest, false, false);
+            tree.flush_layout(&mut fonts, 16.0);
+            tree.scroll_state(list, Axis::Y).unwrap().position
+        };
+        assert_eq!(reveal(&mut tree, 10), 150.0, "a row below lands at the bottom");
+        assert_eq!(reveal(&mut tree, 8), 150.0, "a visible row does not scroll");
+        assert_eq!(reveal(&mut tree, 2), 46.0, "a row above lands at the top");
+    }
 
     #[test]
     fn a_smooth_scroll_to_a_far_target_starts_a_viewport_away_from_it() {
@@ -466,6 +636,66 @@ mod tests {
         assert_eq!((state.position, state.target), (1800.0, 1900.0));
         set_scroll(&mut tree, list, Axis::Y, 1850.0, true, false);
         assert_eq!(tree.scroll_state(list, Axis::Y).unwrap().position, 1800.0, "near targets animate the whole way");
+    }
+
+    #[test]
+    fn a_scroll_box_reports_its_extent_changing_under_a_still_offset() {
+        let mut tree = crate::tree::Tree::new((40.0, 100.0));
+        let row = |i: usize| Desc { style: Style { height: Dimension::Px(20.0), flex_shrink: 0.0, ..Style::default() }, key: Some(format!("row{i}")), ..Desc::default() };
+        let rows = |count: usize| Desc {
+            children: vec![Desc {
+                style: Style { width: Dimension::Px(40.0), height: Dimension::Px(100.0), overflow: Overflow::Scroll, flex_direction: crate::style::FlexDirection::Column, ..Style::default() },
+                key: Some("box".into()),
+                scroll_events: true,
+                children: (0..count).map(row).collect(),
+                ..Desc::default()
+            }],
+            ..Desc::default()
+        };
+        let mut fonts = crate::fonts::FontRegistry::bundled();
+        tree.reconcile(rows(3));
+        tree.flush_layout(&mut fonts, 16.0);
+        let scroller = tree.find("box").unwrap();
+        assert!(tree.take_scroll_emit(scroller).is_none(), "content that fits reports nothing");
+        tree.reconcile(rows(8));
+        tree.flush_layout(&mut fonts, 16.0);
+        let grown = tree.take_scroll_emit(scroller).expect("growing past the viewport is reported");
+        assert_eq!((grown.offset, grown.max), (0.0, 60.0));
+        assert!(tree.take_scroll_emit(scroller).is_none(), "an unchanged extent is reported once");
+        tree.reconcile(rows(3));
+        tree.flush_layout(&mut fonts, 16.0);
+        let shrunk = tree.take_scroll_emit(scroller).expect("shrinking back inside the viewport is reported");
+        assert_eq!((shrunk.offset, shrunk.max), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_wheel_tick_that_lands_the_running_animation_records_the_new_offset() {
+        let mut tree = crate::tree::Tree::new((40.0, 100.0));
+        let row = |i: usize| Desc { style: Style { height: Dimension::Px(20.0), flex_shrink: 0.0, ..Style::default() }, key: Some(format!("row{i}")), ..Desc::default() };
+        tree.reconcile(Desc {
+            children: vec![Desc {
+                style: Style { width: Dimension::Px(40.0), height: Dimension::Px(100.0), overflow: Overflow::Scroll, flex_direction: crate::style::FlexDirection::Column, ..Style::default() },
+                key: Some("box".into()),
+                children: (0..20).map(row).collect(),
+                ..Desc::default()
+            }],
+            ..Desc::default()
+        });
+        let mut fonts = crate::fonts::FontRegistry::bundled();
+        tree.flush_layout(&mut fonts, 16.0);
+        let scroller = tree.find("box").unwrap();
+        let max = tree.scroll_max(scroller, Axis::Y);
+        tree.scroll_state_mut(scroller, Axis::Y).unwrap().set_target(max);
+        tree.touch_bar(scroller, Axis::Y);
+        while tree.step_bar(scroller, Axis::Y, true, 0.05, Instant::now()) {}
+        assert!(tree.bar_opacity(scroller, Axis::Y) > 0.0);
+        let scene = crate::record::record_changes(&mut tree, &fonts, &crate::scene::Scene::default(), true).scene;
+        let notch = crate::scroll::profiles::Notch { rows: 3.0, tau: 0.05 };
+        tick_scroll(&mut tree, scroller, Axis::Y, &notch, 20.0);
+        assert_eq!(tree.scroll_state(scroller, Axis::Y).unwrap().position, max, "the tick lands the running animation at its target");
+        tree.flush_layout(&mut fonts, 16.0);
+        let kept = crate::record::record_changes(&mut tree, &fonts, &scene, false).scene;
+        assert!(kept == crate::record::record_scene(&tree, &fonts), "the landed offset is recorded");
     }
 
     #[test]
@@ -528,6 +758,71 @@ mod tests {
         let later = now + GESTURE_GAP * 2;
         assert_eq!(rails.steer((8.0, 8.0), later), (8.0, 8.0), "a new gesture decides again");
         assert_eq!(rails.steer((1.0, 9.0), later), (1.0, 9.0), "a diagonal gesture moves both ways");
+    }
+
+    #[test]
+    fn a_gesture_keeps_scrolling_what_it_started_over() {
+        let list = |key: &str, overlay: bool| Desc {
+            style: Style {
+                width: Dimension::Px(40.0),
+                height: Dimension::Px(100.0),
+                overflow: Overflow::Scroll,
+                position: if overlay { Position::Absolute } else { Position::Flow },
+                inset: if overlay { Inset::top_left(0.0, 0.0) } else { Inset::default() },
+                ..Style::default()
+            },
+            key: Some(key.into()),
+            children: vec![Desc { style: Style { height: Dimension::Px(400.0), ..Style::default() }, ..Desc::default() }],
+            ..Desc::default()
+        };
+        let page = |children: Vec<Desc>| Desc { children, ..Desc::default() };
+        let mut tree = crate::tree::Tree::new((40.0, 100.0));
+        let mut fonts = crate::fonts::FontRegistry::bundled();
+        tree.reconcile(page(vec![list("transcript", false)]));
+        tree.flush_layout(&mut fonts, 16.0);
+        let transcript = tree.find("transcript").unwrap();
+        let now = Instant::now();
+        let mut latch = Latch::default();
+        assert_eq!(latch.target(&tree, 0, None, (20.0, 50.0), Axis::Y, now), Some(transcript));
+
+        tree.reconcile(page(vec![list("transcript", false), list("menu", true)]));
+        tree.flush_layout(&mut fonts, 16.0);
+        let menu = tree.find("menu").unwrap();
+        assert_eq!(tree.scroller_at(20.0, 50.0, Axis::Y), Some(menu), "the menu opened under the pointer");
+        let momentum = now + GESTURE_GAP / 2;
+        assert_eq!(latch.target(&tree, 0, None, (20.0, 50.0), Axis::Y, momentum), Some(transcript), "momentum stays on the transcript");
+        assert_eq!(latch.target(&tree, 0, None, (20.0, 50.0), Axis::Y, momentum), Some(transcript));
+
+        let next = momentum + GESTURE_GAP * 2;
+        assert_eq!(latch.target(&tree, 0, None, (20.0, 50.0), Axis::Y, next), Some(menu), "a new gesture scrolls the menu");
+
+        tree.reconcile(page(vec![list("transcript", false)]));
+        tree.flush_layout(&mut fonts, 16.0);
+        assert_eq!(latch.target(&tree, 0, None, (20.0, 50.0), Axis::Y, next), None, "the menu closed mid-gesture");
+        assert_eq!(latch.target(&tree, 1, None, (20.0, 50.0), Axis::Y, next + GESTURE_GAP * 2), Some(transcript));
+        assert_eq!(latch.target(&tree, 0, None, (20.0, 50.0), Axis::Y, next + GESTURE_GAP * 2), None, "another view mid-gesture");
+    }
+
+    #[test]
+    fn moving_the_pointer_ends_a_wheel_gesture_but_not_trackpad_momentum() {
+        let pane = |key: &str| Desc {
+            style: Style { width: Dimension::Px(50.0), height: Dimension::Px(100.0), overflow: Overflow::Scroll, ..Style::default() },
+            key: Some(key.into()),
+            children: vec![Desc { style: Style { height: Dimension::Px(400.0), ..Style::default() }, ..Desc::default() }],
+            ..Desc::default()
+        };
+        let mut tree = crate::tree::Tree::new((100.0, 100.0));
+        tree.reconcile(Desc { style: Style { flex_direction: crate::style::FlexDirection::Row, ..Style::default() }, children: vec![pane("list"), pane("details")], ..Desc::default() });
+        tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+        let (list, details) = (tree.find("list").unwrap(), tree.find("details").unwrap());
+        let now = Instant::now();
+        let mut latch = Latch::default();
+        assert_eq!(latch.target(&tree, 0, Some((25.0, 50.0)), (25.0, 50.0), Axis::Y, now), Some(list));
+        assert_eq!(latch.target(&tree, 0, Some((26.0, 51.0)), (26.0, 51.0), Axis::Y, now), Some(list), "a pointer that barely moves keeps the gesture");
+        assert_eq!(latch.target(&tree, 0, Some((75.0, 50.0)), (75.0, 50.0), Axis::Y, now), Some(details), "the wheel follows the pointer to the other pane");
+        let mut momentum = Latch::default();
+        assert_eq!(momentum.target(&tree, 0, None, (25.0, 50.0), Axis::Y, now), Some(list));
+        assert_eq!(momentum.target(&tree, 0, None, (75.0, 50.0), Axis::Y, now), Some(list), "trackpad momentum stays put until a new swipe begins");
     }
 
     #[test]

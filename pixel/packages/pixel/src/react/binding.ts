@@ -1,8 +1,8 @@
-import type { DiffRow, HighlightSpan, HostOptions, MarkdownBlock, NativeEngine, TerminalStream } from "./native";
+import type { DiffRow, HighlightSpan, HostOptions, MarkdownBlock, NativeEngine, TerminalStream, TrackpadHelper } from "./native";
 
 export interface NativeBinding {
   PixelEngine: {
-    new (tty?: string, wrapper?: string, sessionEnv?: Record<string, string>, host?: HostOptions, stream?: TerminalStream): NativeEngine;
+    new (tty?: string, wrapper?: string, sessionEnv?: Record<string, string>, host?: HostOptions, stream?: TerminalStream, trackpadHelper?: TrackpadHelper): NativeEngine;
     withBackend(name: string, options?: string): NativeEngine;
   };
   prepareFonts?(): void;
@@ -12,6 +12,14 @@ export interface NativeBinding {
   parseMarkdown(source: string, streaming?: boolean): MarkdownBlock[];
   encodeRecording?(jobJson: string, onProgress?: (err: unknown, percent: number) => void): Promise<void>;
   captureFilmstrip?(dir: string, frames: number[], tileWidth: number, width: number, height: number): Promise<Buffer>;
+  videoStill?(path: string, ms: number, width: number, height: number, exact: boolean): Promise<string>;
+  videoInfo?(path: string): Promise<string>;
+  removeVideoStills?(): void;
+  compileShader?(source: string): {
+    program?: number;
+    params: { name: string; kind: string }[];
+    error?: { kind: string; line: number; column: number; message: string };
+  };
 }
 
 let installed: NativeBinding | null = null;

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Box, Text } from "@zenbu-labs/pixel";
+import { Box, Text, cancelable } from "@zenbu-labs/pixel";
+import type { WheelEvent } from "@zenbu-labs/pixel";
 import { Backdrop } from "../modals";
 import { Icon } from "../icons";
 import type { IconName } from "../icons";
@@ -80,12 +81,11 @@ export function SettingsCard({
           height,
           flexDirection: "row",
           background: theme.overlay,
-          cornerRadius: rem * 0.55,
           border: { width: 1, color: theme.fieldBorder },
           overflow: "hidden",
         }}
         onClick={() => {}}
-        onWheel={() => {}}
+        onWheel={cancelable((event: WheelEvent) => event.preventDefault())}
       >
         <Box
           style={{
@@ -107,9 +107,8 @@ export function SettingsCard({
                     justifyContent: compact ? "center" : "start",
                     gap: rem * 0.6,
                     padding: { left: compact ? 0 : rem * 0.75 },
-                    cornerRadius: rem * 0.4,
                     background: active ? theme.hover : undefined,
-                    hoverBackground: theme.hover,
+                    hoverBackground: active ? undefined : theme.field,
                   }}
                   onClick={() => actions.section(section)}
                 >

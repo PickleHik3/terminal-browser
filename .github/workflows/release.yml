@@ -11,6 +11,11 @@ on:
         type: choice
         default: none
         options: [none, patch, minor, major]
+      notes:
+        # fixme: placeholder copy
+        description: "Release notes"
+        type: string
+        default: ""
       deploy_worker:
         description: "Deploy the release worker even for a branch build"
         type: boolean
@@ -107,6 +112,7 @@ jobs:
           name: pixel-native-${{ matrix.target }}
           path: pixel/packages/native/${{ matrix.target }}/pixel.node
           if-no-files-found: error
+          retention-days: 3
       - run: node native/build.mjs --release
       - run: |
           newest="$(objdump -T native/dist/terminal-browser.node | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
@@ -116,6 +122,7 @@ jobs:
           name: terminal-browser-native-${{ matrix.target }}
           path: native/dist/terminal-browser.node
           if-no-files-found: error
+          retention-days: 3
 
   build:
     needs: [prepare, native-linux]
@@ -190,6 +197,7 @@ jobs:
             dist-release/terminal-browser-${{ matrix.target }}.tar.gz
             dist-release/manifest-${{ matrix.target }}.json
           if-no-files-found: error
+          retention-days: 3
 
   release:
     runs-on: ubuntu-latest
@@ -209,6 +217,18 @@ jobs:
           merge-multiple: true
           path: dist-release
 
+      - name: Check every target was built
+        run: |
+          for target in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+            for file in "terminal-browser-$target.tar.gz" "manifest-$target.json"; do
+              if [ ! -f "dist-release/$file" ]; then
+                # fixme: placeholder copy
+                echo "::error::$file is missing. Its build artifact may have expired, so re-run all jobs instead of only the failed ones."
+                exit 1
+              fi
+            done
+          done
+
       - name: Publish
         id: publish
         env:
@@ -224,13 +244,15 @@ jobs:
         if: needs.prepare.outputs.channel == 'stable'
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES_INPUT: ${{ inputs.notes }}
         run: |
           VERSION="${{ needs.prepare.outputs.version }}"
           if ! gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release create "$VERSION" \
-              --title "$VERSION" \
-              --notes "$(printf 'Install:\n\n```sh\ncurl -fsSL %s | bash\n```\n\nPinned to this version:\n\n```sh\ncurl -fsSL %s | bash\n```\n' \
-                "${{ steps.publish.outputs.latest }}" "${{ steps.publish.outputs.pinned }}")"
+            printf %s "$NOTES_INPUT" | jq -Rjs 'if startswith("\"") then (try fromjson catch .) else . end' > /tmp/notes.md
+            if grep -q '[^[:space:]]' /tmp/notes.md; then printf '\n\n' >> /tmp/notes.md; else : > /tmp/notes.md; fi
+            printf 'Install:\n\n```sh\ncurl -fsSL %s | bash\n```\n\nPinned to this version:\n\n```sh\ncurl -fsSL %s | bash\n```\n' \
+              "${{ steps.publish.outputs.latest }}" "${{ steps.publish.outputs.pinned }}" >> /tmp/notes.md
+            gh release create "$VERSION" --title "$VERSION" --notes-file /tmp/notes.md
           fi
           gh release upload "$VERSION" dist-release/terminal-browser-*.tar.gz --clobber
 

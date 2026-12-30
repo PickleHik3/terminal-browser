@@ -12,6 +12,7 @@ pixel-core = { workspace = true }
 pixel-terminal = { workspace = true }
 pixel-raster = { workspace = true }
 pixel-bridge = { workspace = true, features = ["napi"] }
+pixel-video = { workspace = true }
 napi = { version = "2", default-features = false, features = ["napi8"] }
 napi-derive = "2"
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +21,7 @@ openh264 = { version = "0.9.7", features = ["source"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 mp4 = "0.14.0"
 png = "0.18.1"
+image = { workspace = true, features = ["bmp"] }
 tiny-skia.workspace = true
 rustix = { workspace = true }
 

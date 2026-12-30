@@ -38,7 +38,6 @@ export function FindBar({
         gap: rem * 0.2,
         padding: { left: rem * 0.6, right: rem * 0.3 },
         background: theme.overlay,
-        cornerRadius: rem * 0.5,
         border: { width: 1, color: theme.fieldBorder },
       }}
     >
@@ -78,7 +77,6 @@ function FindButton({
         height: rem * 1.2,
         alignItems: "center",
         justifyContent: "center",
-        cornerRadius: rem * 0.25,
         hoverBackground: theme.hover,
         flexShrink: 0,
       }}
@@ -117,8 +115,8 @@ export function DownloadHud({
         gap: rem * 0.5,
         padding: { left: rem * 0.8, right: rem * 0.8 },
         background: theme.overlay,
-        cornerRadius: rem * 0.5,
         border: { width: 1, color: theme.fieldBorder },
+        pointerEvents: "none",
       }}
     >
       <Icon icon="download" size={rem * 0.95} color={theme.muted} />
@@ -157,8 +155,8 @@ export function Toast({
         maxWidth: Math.min(rem * 21, layout.width - rem * 1.5 - safeRight),
         padding: { left: rem * 0.9, right: rem * 0.9, top: rem * 0.5, bottom: rem * 0.5 },
         background: toast.alert ? mix(theme.overlay, theme.red, 0.22) : theme.overlay,
-        cornerRadius: rem * 0.5,
         border: { width: 1, color: toast.alert ? mix(theme.overlay, theme.red, 0.5) : theme.fieldBorder },
+        pointerEvents: "none",
       }}
     >
       <Box style={{ alignItems: "start", gap: rem * 0.5 }}>
@@ -179,9 +177,9 @@ export function Toast({
               height: rem * 1.3,
               alignItems: "center",
               justifyContent: "center",
-              cornerRadius: rem * 0.3,
               hoverBackground: theme.hover,
               flexShrink: 0,
+              pointerEvents: "auto",
             }}
             onClick={actions.toastDismiss}
           >
@@ -208,11 +206,11 @@ export function Toast({
             alignItems: "center",
             justifyContent: "center",
             padding: { left: rem * 0.8, right: rem * 0.8 },
-            cornerRadius: rem * 0.3,
             background: mix(theme.overlay, theme.fg, 0.14),
             hoverBackground: mix(theme.overlay, theme.fg, 0.24),
             border: { width: 1, color: mix(theme.overlay, theme.fg, 0.3) },
             flexShrink: 0,
+            pointerEvents: "auto",
           }}
           onClick={action.run}
         >
@@ -249,8 +247,8 @@ export function ZoomHud({
         alignItems: "center",
         padding: { left: rem * 0.8, right: rem * 0.8 },
         background: theme.overlay,
-        cornerRadius: rem * 0.5,
         border: { width: 1, color: theme.fieldBorder },
+        pointerEvents: "none",
       }}
     >
       <Text style={{ fontSize: rem * 0.9, wrap: false, selectable: false }}>

@@ -53,7 +53,7 @@ impl Pacing {
     }
 }
 
-pub(crate) fn find_device_attributes(buf: &[u8]) -> Option<std::ops::Range<usize>> {
+pub fn find_device_attributes(buf: &[u8]) -> Option<std::ops::Range<usize>> {
     let mut from = 0;
     while let Some(at) = buf[from..].windows(3).position(|w| w == b"\x1b[?").map(|pos| from + pos) {
         let params = buf[at + 3..].iter().take_while(|&&b| b.is_ascii_digit() || b == b';').count();

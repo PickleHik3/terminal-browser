@@ -19,6 +19,8 @@ app.commandLine.appendSwitch("disable-features", "FedCm");
 // Without a limit Chromium lets each session's cache grow with the free space of the disk.
 app.commandLine.appendSwitch("disk-cache-size", String(256 * 1024 * 1024));
 
+app.on("window-all-closed", () => {});
+
 if (process.env.TERMINAL_BROWSER_DISABLE_GPU === "1") {
   app.commandLine.appendSwitch("disable-gpu");
 }

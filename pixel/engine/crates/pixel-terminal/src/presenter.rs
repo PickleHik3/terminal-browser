@@ -6,7 +6,7 @@ use pixel_core::backend::{Event, Frame};
 use pixel_core::fonts::Font;
 use pixel_core::{Device, Mouse};
 use pixel_kitty::Kitty;
-use pixel_kitty::native::Pane;
+use pixel_kitty::native::{Pane, TrackpadHelper};
 
 use crate::terminal::{DEFAULT_CELL, SessionEnv, Terminal, WindowSize};
 
@@ -14,9 +14,11 @@ const INLINE_BYTES_PER_SEC: f32 = 3_000_000.0;
 
 pub(crate) trait Presenter: Send {
     fn name(&self) -> &'static str;
+    fn terminal(&self) -> Option<&'static str> {
+        None
+    }
     fn device(&self, cell: (u32, u32)) -> Device;
     fn whole_cells(&self) -> bool;
-    fn renew(&self, term: &mut Terminal, env: &SessionEnv) -> io::Result<Box<dyn Presenter>>;
     fn close(&mut self, term: &mut Terminal);
 
     fn present(&mut self, term: &mut Terminal, frame: Frame<'_>) -> io::Result<usize>;
@@ -66,7 +68,7 @@ pub(crate) trait Presenter: Send {
         shape
     }
 
-    fn start_input(&mut self, _term: &mut Terminal) {}
+    fn start_input(&mut self, _term: &mut Terminal, _trackpad_helper: &TrackpadHelper) {}
     fn native_scroll(&self) -> bool {
         false
     }
@@ -122,16 +124,16 @@ impl Presenter for KittyPresenter {
         "kitty"
     }
 
+    fn terminal(&self) -> Option<&'static str> {
+        Some(self.kitty.terminal())
+    }
+
     fn device(&self, _cell: (u32, u32)) -> Device {
         Device::default()
     }
 
     fn whole_cells(&self) -> bool {
         false
-    }
-
-    fn renew(&self, term: &mut Terminal, env: &SessionEnv) -> io::Result<Box<dyn Presenter>> {
-        Ok(Box::new(Self::new(term, env)?))
     }
 
     fn close(&mut self, _term: &mut Terminal) {
@@ -191,7 +193,7 @@ impl Presenter for KittyPresenter {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        [self.kitty.idle_flatten_at(), self.kitty.overlay_due()].into_iter().flatten().min()
+        [self.kitty.idle_flatten_at(), self.kitty.overlay_due(), self.kitty.native_wake_due()].into_iter().flatten().min()
     }
 
     fn schedule_present(&mut self, at: Option<Instant>) {
@@ -230,13 +232,13 @@ impl Presenter for KittyPresenter {
         self.kitty.pointer_shape(shape)
     }
 
-    fn start_input(&mut self, term: &mut Terminal) {
+    fn start_input(&mut self, term: &mut Terminal, trackpad_helper: &TrackpadHelper) {
         if (term.is_hosted() && !term.is_embedded()) || (term.is_stream() && !self.local_terminal) {
             self.kitty.native().stop();
             return;
         }
         let waker = term.waker().ok().map(|waker| Box::new(move || waker.wake()) as pixel_kitty::native::Waker);
-        self.kitty.native().start(waker);
+        self.kitty.native().start(trackpad_helper, waker);
     }
 
     fn native_scroll(&self) -> bool {
@@ -313,12 +315,8 @@ impl Presenter for CellsPresenter {
         true
     }
 
-    fn renew(&self, _term: &mut Terminal, env: &SessionEnv) -> io::Result<Box<dyn Presenter>> {
-        Ok(Box::new(Self::new(env)))
-    }
-
     fn close(&mut self, term: &mut Terminal) {
-        let _ = term.write(b"\x1b[0m\x1b[0 q");
+        let _ = term.write(b"\x1b[0m\x1b[0 q\x1b[H\x1b[2J");
     }
 
     fn present(&mut self, term: &mut Terminal, frame: Frame<'_>) -> io::Result<usize> {

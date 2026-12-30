@@ -54,6 +54,11 @@ export interface SurfaceLayout {
   scale: number;
 }
 
+export interface ScreenSize {
+  width: number;
+  height: number;
+}
+
 export function cssSize(width: number, height: number, scale: number) {
   return { width: cssLength(width, scale), height: cssLength(height, scale) };
 }
@@ -70,11 +75,16 @@ function cssLength(pixels: number, scale: number) {
   return css;
 }
 
+// The size in device pixels that Chromium paints a page of this many CSS pixels at.
+export function deviceSize(cssWidth: number, cssHeight: number, scale: number) {
+  return { width: paintedLength(cssWidth, scale), height: paintedLength(cssHeight, scale) };
+}
+
 // The size Chromium paints a view that fits this area. Shown at any other size, a view is
 // rescaled whole on every frame.
 export function frameSize(width: number, height: number, scale: number) {
   const css = cssSize(width, height, scale);
-  return { width: paintedLength(css.width, scale), height: paintedLength(css.height, scale) };
+  return deviceSize(css.width, css.height, scale);
 }
 
 export function damageOf(info: TextureInfo) {

@@ -18,6 +18,7 @@ pub(crate) enum MeasureCtx {
     Image {
         src: String,
         size: Option<(u32, u32)>,
+        max: (Option<f32>, Option<f32>),
     },
 }
 
@@ -29,7 +30,7 @@ pub(super) fn measure(
 ) -> taffy::Size<f32> {
     match context {
         None => taffy::Size::ZERO,
-        Some(MeasureCtx::Image { size, .. }) => measure_image(known, available, *size),
+        Some(MeasureCtx::Image { size, max, .. }) => measure_image(known, available, *size, *max),
         Some(MeasureCtx::Text {
             text,
             px,
@@ -39,7 +40,6 @@ pub(super) fn measure(
             cell_caret,
             ..
         }) => measure_wrapped_text(
-            known,
             available,
             text,
             *px,
@@ -56,6 +56,7 @@ fn measure_image(
     known: taffy::Size<Option<f32>>,
     available: taffy::Size<taffy::AvailableSpace>,
     size: Option<(u32, u32)>,
+    max: (Option<f32>, Option<f32>),
 ) -> taffy::Size<f32> {
     let Some((nw, nh)) = size else {
         return taffy::Size::ZERO;
@@ -75,10 +76,12 @@ fn measure_image(
             height: h,
         },
         (None, None) => {
-            let width = match available.width {
+            let room = match available.width {
                 taffy::AvailableSpace::Definite(aw) => nw.min(aw),
                 _ => nw,
             };
+            let width = max.0.map_or(room, |limit| room.min(limit));
+            let width = max.1.map_or(width, |limit| width.min(limit * nw / nh));
             taffy::Size {
                 width,
                 height: width * nh / nw,
@@ -89,7 +92,6 @@ fn measure_image(
 
 #[allow(clippy::too_many_arguments)]
 fn measure_wrapped_text(
-    known: taffy::Size<Option<f32>>,
     available: taffy::Size<taffy::AvailableSpace>,
     text: &str,
     px: f32,
@@ -104,16 +106,15 @@ fn measure_wrapped_text(
         .horizontal_line_metrics(px)
         .map_or(px, |m| m.new_line_size);
     let max_width = if wrap {
-        match (known.width, available.width) {
-            (Some(w), _) => Some(w),
-            (None, taffy::AvailableSpace::Definite(w)) => Some(w),
-            (None, taffy::AvailableSpace::MinContent) => Some(0.0),
-            (None, taffy::AvailableSpace::MaxContent) => None,
+        match available.width {
+            taffy::AvailableSpace::Definite(w) => Some(w),
+            taffy::AvailableSpace::MinContent => Some(0.0),
+            taffy::AvailableSpace::MaxContent => None,
         }
     } else {
         None
     };
-    let lines = wrap_lines(text, font, px, max_width, marks);
+    let lines = wrap_lines(text, font, px, max_width.map(|w| w + crate::wrap::WRAP_SLACK), marks);
     let widest = lines
         .iter()
         .map(|r| {
@@ -278,7 +279,7 @@ fn to_taffy_px(style: &Style, hidden: bool, input: bool) -> taffy::Style {
             height: dimension(style.height),
         },
         min_size: taffy::Size {
-            width: if input && !style.wrap {
+            width: if !style.wrap && (input || (style.ellipsis.is_some() && style.min_width == Dimension::Auto)) {
                 length(0.0)
             } else {
                 dimension(style.min_width)
@@ -289,6 +290,7 @@ fn to_taffy_px(style: &Style, hidden: bool, input: bool) -> taffy::Style {
             width: dimension(style.max_width),
             height: dimension(style.max_height),
         },
+        aspect_ratio: style.aspect_ratio,
         padding: taffy::Rect {
             left: length(style.padding.left),
             right: length(style.padding.right),

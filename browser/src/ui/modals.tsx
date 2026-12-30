@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
-import { Box, Input, Text } from "@zenbu-labs/pixel";
+import { useLayoutEffect, useRef } from "react";
+import { Box, Image, Input, Text } from "@zenbu-labs/pixel";
 import type { NodeHandle } from "@zenbu-labs/pixel";
 import type { WebViewState } from "@zenbu-labs/pixel";
 import { Icon } from "./icons";
@@ -9,19 +9,21 @@ import type { ChromeActions, ChromeLayout, NewTabView, PaletteView } from "./typ
 export function Backdrop({
   layout,
   top = 0,
+  area = { x: 0, y: top, width: layout.width, height: layout.height - top },
   onClose,
 }: {
   layout: ChromeLayout;
   top?: number;
+  area?: { x: number; y: number; width: number; height: number };
   onClose(): void;
 }) {
   return (
     <Box
       style={{
         position: "absolute",
-        inset: { top, left: 0 },
-        width: layout.width,
-        height: layout.height - top,
+        inset: { top: area.y, left: area.x },
+        width: area.width,
+        height: area.height,
       }}
       onClick={onClose}
     />
@@ -29,18 +31,13 @@ export function Backdrop({
 }
 
 
-function lastRowRadius(last: boolean, rem: number, border = 1) {
-  if (!last) return undefined;
-  const radius = Math.max(2, rem * 0.55 - border);
-  return { topLeft: 0, topRight: 0, bottomLeft: radius, bottomRight: radius };
-}
-
-function ModalCard({
+export function ModalCard({
   layout,
   theme,
   width,
   borderWidth = 1,
   backdropTop = 0,
+  backdropArea,
   onClose,
   children,
 }: {
@@ -49,12 +46,13 @@ function ModalCard({
   width: number;
   borderWidth?: number;
   backdropTop?: number;
+  backdropArea?: { x: number; y: number; width: number; height: number };
   onClose(): void;
   children: React.ReactNode;
 }) {
   return (
     <>
-      <Backdrop layout={layout} top={backdropTop} onClose={onClose} />
+      <Backdrop layout={layout} top={backdropTop} area={backdropArea} onClose={onClose} />
       <Box
         style={{
           position: "absolute",
@@ -65,7 +63,6 @@ function ModalCard({
           width: Math.round(width),
           flexDirection: "column",
           background: theme.overlay,
-          cornerRadius: layout.rem * 0.55,
           border: { width: borderWidth, color: theme.fieldBorder },
           overflow: "hidden",
         }}
@@ -92,7 +89,7 @@ export function PaletteCard({
   const cardW = Math.min(rem * 26, layout.width - rem * 4);
   const rowH = rem * 2;
   const input = useRef<NodeHandle | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     input.current?.focus();
   }, []);
   return (
@@ -137,7 +134,6 @@ export function PaletteCard({
               padding: { left: rem * 0.85, right: rem * 0.85 },
               background: i === view.index ? theme.hover : undefined,
               hoverBackground: theme.hover,
-              cornerRadius: lastRowRadius(i === view.items.length - 1, rem),
             }}
             onClick={() => actions.paletteRun(i)}
           >
@@ -178,7 +174,7 @@ export function UrlCard({
   const rem = layout.rem;
   const cardW = Math.min(rem * 38, layout.width - rem * 4);
   const input = useRef<NodeHandle | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     input.current?.focus();
     input.current?.selectAll();
   }, []);
@@ -207,6 +203,15 @@ export function UrlCard({
   );
 }
 
+const NEW_TAB_ROW = 2.6;
+const NEW_TAB_INPUT = 3.4;
+
+export function newTabRowsFit(layout: ChromeLayout, most: number): number {
+  const top = layout.toolbarHeight + layout.rem * 1.2;
+  const room = layout.height - top - layout.rem * (NEW_TAB_INPUT + 1.2);
+  return Math.max(1, Math.min(most, Math.floor(room / (layout.rem * NEW_TAB_ROW))));
+}
+
 export function NewTabCard({
   view,
   actions,
@@ -220,11 +225,14 @@ export function NewTabCard({
 }) {
   const rem = layout.rem;
   const cardW = Math.min(rem * 38, layout.width - rem * 4);
-  const rowH = rem * 2.6;
+  const rowH = rem * NEW_TAB_ROW;
+  const charW = (size: number) => rem * size * 0.6;
+  const fit = (text: string, chars: number) =>
+    text.length > chars ? `${text.slice(0, Math.max(0, chars - 1)).trimEnd()}…` : text;
   const input = useRef<NodeHandle | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     input.current?.focus();
-  }, []);
+  }, [view.browsing]);
   return (
     <ModalCard
       layout={layout}
@@ -236,65 +244,101 @@ export function NewTabCard({
     >
       <Box
         style={{
-          height: rem * 3.4,
+          height: rem * NEW_TAB_INPUT,
           alignItems: "center",
           gap: rem * 0.7,
           padding: { left: rem * 1.1, right: rem * 1.1 },
-          border: view.suggestions.length ? { bottom: [1, theme.hairline] } : undefined,
+          border: view.results.length || view.empty ? { bottom: [1, theme.hairline] } : undefined,
         }}
       >
-        <Icon icon="search" size={rem * 1.5} color={theme.muted} />
+        <Icon icon={view.browsing ? "history" : "search"} size={rem * 1.5} color={theme.muted} />
         <Input
+          key={view.browsing ? "browsing" : "search"}
           ref={input}
           autoFocus
+          defaultValue={view.query}
           style={{ flexGrow: 1, flexBasis: 0, wrap: false, fontSize: rem * 1.35 }}
           caretColor={theme.accent}
           selectionColor={theme.selection}
           onChange={(text) => actions.newTabQuery(text)}
         />
+        {view.browsing && (
+          <Text style={{ fontSize: rem * 0.95, color: theme.disabled, wrap: false, selectable: false, flexShrink: 0 }}>
+            {NEW_TAB_COPY.browseHint}
+          </Text>
+        )}
       </Box>
-      {view.suggestions.length > 0 && (
+      {view.empty && (
+        <Box style={{ height: rowH, alignItems: "center", padding: { left: rem * 1.1, right: rem * 1.1 } }}>
+          <Text style={{ fontSize: rem * 1.1, color: theme.disabled, wrap: false, selectable: false }}>{view.empty}</Text>
+        </Box>
+      )}
+      {view.results.length > 0 && (
         <Box style={{ flexDirection: "column" }}>
-          {view.suggestions.map((suggestion, i) => {
-            const text = suggestion.kind === "app" ? suggestion.name : suggestion.text;
-            const maxChars = Math.floor((cardW - rem * 4.05) / (rem * 1.2 * 0.6));
-            const shown =
-              text.length > maxChars
-                ? `${text.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`
-                : text;
+          {view.results.map(({ text, detail, meta, favicon, icon }, i) => {
+            const room = cardW - rem * 4.05 - (meta ? charW(1) * (meta.length + 2) : 0);
+            const title = fit(text, Math.floor((detail ? room * 0.55 : room) / charW(1.2)));
+            const rest = detail
+              ? fit(detail, Math.floor((room - title.length * charW(1.2) - rem * 0.8) / charW(1)))
+              : null;
+            const selected = i === view.index;
             return (
               <Box
-                key={suggestion.kind === "app" ? `app:${suggestion.id}` : `${i}:${text}`}
+                key={`${i}:${icon}:${text}:${detail ?? ""}`}
                 style={{
                   height: rowH,
                   alignItems: "center",
                   gap: rem * 0.8,
                   padding: { left: rem * 1.1, right: rem * 1.1 },
-                  background: i === view.index ? theme.hover : undefined,
+                  background: selected ? theme.hover : undefined,
                   hoverBackground: theme.hover,
-                  cornerRadius: lastRowRadius(i === view.suggestions.length - 1, rem, layout.stroke),
                 }}
                 onClick={() => actions.newTabPick(i)}
               >
-                <Icon
-                  icon={suggestion.kind === "app" ? "terminal" : "search"}
-                  size={rem * 1.05}
-                  color={theme.disabled}
-                />
+                {favicon ? (
+                  <Image
+                    src={favicon}
+                    error={<Icon icon={icon} size={rem * 1.05} color={theme.disabled} />}
+                    style={{ width: rem * 1.05, height: rem * 1.05, flexShrink: 0 }}
+                  />
+                ) : (
+                  <Icon icon={icon} size={rem * 1.05} color={theme.disabled} />
+                )}
                 <Text
                   style={{
-                    flexGrow: 1,
-                    flexBasis: 0,
                     flexShrink: 1,
+                    flexGrow: rest ? 0 : 1,
+                    flexBasis: rest ? "auto" : 0,
                     fontSize: rem * 1.2,
-                    color: i === view.index ? theme.fg : theme.muted,
+                    color: selected ? theme.fg : theme.muted,
                     wrap: false,
                     selectable: false,
                     overflow: "hidden",
                   }}
                 >
-                  {shown}
+                  {title}
                 </Text>
+                {rest && (
+                  <Text
+                    style={{
+                      flexGrow: 1,
+                      flexBasis: 0,
+                      flexShrink: 1,
+                      fontSize: rem * 1,
+                      color: theme.disabled,
+                      wrap: false,
+                      selectable: false,
+                      overflow: "hidden",
+                    }}
+                  >
+                    {rest}
+                  </Text>
+                )}
+                {meta && (
+                  <Text style={{ fontSize: rem * 1, color: theme.disabled, wrap: false, selectable: false, flexShrink: 0 }}>
+                    {meta}
+                  </Text>
+                )}
               </Box>
             );
           })}
@@ -304,3 +348,4 @@ export function NewTabCard({
   );
 }
 
+const NEW_TAB_COPY = { browseHint: "esc to go back" };

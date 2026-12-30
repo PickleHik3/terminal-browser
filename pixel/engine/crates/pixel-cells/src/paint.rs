@@ -1,7 +1,7 @@
 use pixel_core::CaretShape;
 use pixel_core::image_cache::ImageStatus;
 use pixel_core::scene::{Item, Op, Scrollbar, Text, TextStyle, ViewFrame};
-use pixel_core::{Axis, LinearGradient, MARK_CHAR, PxRect};
+use pixel_core::{Axis, BlendMode, LinearGradient, MARK_CHAR, Paint, PxRect};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::color::{ColorTier, Palette, blend, distance};
@@ -36,7 +36,21 @@ impl Area {
     }
 }
 
-const WEB_VIEW_LABEL: &str = "web view";
+#[derive(Clone, Copy)]
+struct Cell {
+    char: u32,
+    attrs: u8,
+    fg: Rgb,
+    bg: Rgb,
+}
+
+fn mix(from: Rgb, to: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    [0, 1, 2].map(|c| (f32::from(from[c]) + (f32::from(to[c]) - f32::from(from[c])) * t).round() as u8)
+}
+
+// fixme: placeholder copy
+const LIVE_VIEW_LABEL: &str = "live view";
 const IMAGE_LABEL: &str = "image";
 
 const MONO_HIGHLIGHT_DISTANCE: u32 = 6000;
@@ -48,6 +62,7 @@ pub struct ScenePainter<'a> {
     origin: (i32, i32),
     clips: Vec<Area>,
     caret: Option<Caret>,
+    base: Rgb,
 }
 
 struct Run<'a> {
@@ -67,8 +82,8 @@ pub fn paint_view(grid: &mut CellGrid, palette: &Palette, cell: (f32, f32), view
         x1: (origin.0 + (view.size.0 as f32 / cell.0).round() as i32).min(grid.width as i32),
         y1: (origin.1 + (view.size.1 as f32 / cell.1).round() as i32).min(grid.height as i32),
     };
-    let mut painter = ScenePainter { grid, palette, cell, origin, clips: vec![bounds], caret: None };
     let clear = if view.clear[3] == 0 { [palette.background[0], palette.background[1], palette.background[2], 255] } else { view.clear };
+    let mut painter = ScenePainter { grid, palette, cell, origin, clips: vec![bounds], caret: None, base: blend(clear, palette.background) };
     painter.fill(bounds, clear, false);
     painter.item(&view.scene.root);
     painter.caret
@@ -122,6 +137,56 @@ impl ScenePainter<'_> {
     }
 
     fn item(&mut self, item: &Item) {
+        let Some(mask) = &item.mask else { return self.contents(item) };
+        let area = self.area(item.bounds).intersect(self.clip());
+        let before = self.snapshot(area);
+        self.contents(item);
+        let b = item.bounds;
+        let sampler = mask.sampler(b.x, b.y, b.w, b.h);
+        let mut cells = before.into_iter();
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                let Some(i) = self.at(x, y) else { continue };
+                let Some(under) = cells.next() else { return };
+                let cx = ((x - self.origin.0) as f32 + 0.5) * self.cell.0;
+                let cy = ((y - self.origin.1) as f32 + 0.5) * self.cell.1;
+                self.fade_cell(i, under, sampler.at(cx, cy));
+            }
+        }
+    }
+
+    fn snapshot(&self, area: Area) -> Vec<Cell> {
+        let mut cells = Vec::new();
+        if area.is_empty() {
+            return cells;
+        }
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                if let Some(i) = self.at(x, y) {
+                    cells.push(Cell { char: self.grid.chars[i], attrs: self.grid.attrs[i], fg: self.grid.fg_rgb[i], bg: self.grid.bg_rgb[i] });
+                }
+            }
+        }
+        cells
+    }
+
+    fn fade_cell(&mut self, i: usize, under: Cell, m: f32) {
+        if m >= 1.0 {
+            return;
+        }
+        let bg = mix(under.bg, self.grid.bg_rgb[i], m);
+        let same = self.grid.chars[i] == under.char;
+        if m < 0.25 && !same {
+            self.grid.chars[i] = under.char;
+            self.grid.attrs[i] = under.attrs;
+            self.grid.fg_rgb[i] = under.fg;
+        } else {
+            self.grid.fg_rgb[i] = mix(if same { under.fg } else { bg }, self.grid.fg_rgb[i], m);
+        }
+        self.grid.bg_rgb[i] = bg;
+    }
+
+    fn contents(&mut self, item: &Item) {
         let mut bordered = None;
         for (i, op) in item.ops.iter().enumerate() {
             match (op, item.ops.get(i + 1)) {
@@ -167,10 +232,18 @@ impl ScenePainter<'_> {
                     self.clips.pop();
                 }
             }
+            Op::Shader(run) => {
+                for op in &run.source {
+                    self.op(op);
+                }
+            }
             Op::Rect { rect, color, .. } => self.fill_rect(*rect, *color, false),
             Op::Selection { rect, color } => self.fill_rect(*rect, *color, true),
             Op::Rule { rect, color } => self.rule(*rect, *color),
-            Op::Gradient { rect, gradient, .. } => self.gradient(*rect, gradient),
+            Op::Gradient { rect, gradient, .. } => self.gradient(*rect, gradient, false),
+            Op::Blend { rect, paint: Paint::Solid(color), mode: BlendMode::Source, .. } => self.replace(*rect, *color),
+            Op::Blend { rect, paint: Paint::Solid(color), .. } => self.fill_rect(*rect, *color, false),
+            Op::Blend { rect, paint: Paint::Gradient(gradient), mode, .. } => self.gradient(*rect, gradient, *mode == BlendMode::Source),
             Op::Border { rect, radius, color, .. } => self.border(*rect, radius.iter().any(|r| *r > 0.0), *color),
             Op::Text(text) => self.text_op(text),
             Op::Caret(caret) => {
@@ -180,8 +253,10 @@ impl ScenePainter<'_> {
                 }
             }
             Op::Icon(icon) => {
-                if let Some(glyph) = &icon.glyph {
-                    self.label(icon.rect, glyph, icon.path.stroke.color);
+                let visible = |color: &[u8; 4]| color[3] > 0;
+                let color = icon.path.stroke.as_ref().map(|stroke| stroke.color).filter(visible).or(icon.path.fill.filter(visible));
+                if let (Some(glyph), Some(color)) = (&icon.glyph, color) {
+                    self.label(icon.rect, glyph, color);
                 }
             }
             Op::Image(image) => match (&image.glyph, image.status) {
@@ -191,7 +266,7 @@ impl ScenePainter<'_> {
             },
             Op::Surface(surface) => {
                 let fg = self.palette.foreground;
-                self.placeholder(surface.rect, WEB_VIEW_LABEL, [fg[0], fg[1], fg[2], 160]);
+                self.placeholder(surface.rect, LIVE_VIEW_LABEL, [fg[0], fg[1], fg[2], 160]);
             }
             Op::Scrollbar(bar) => self.scrollbar(bar),
         }
@@ -239,6 +314,21 @@ impl ScenePainter<'_> {
         };
         let clip = self.clip().intersect(inner);
         self.clips.push(clip);
+    }
+
+    fn replace(&mut self, rect: PxRect, color: [u8; 4]) {
+        let area = self.area(rect);
+        if area.x1 <= area.x0 || area.y1 <= area.y0 || rect.w < self.cell.0 * 0.5 || rect.h < self.cell.1 * 0.5 {
+            return self.fill_rect(rect, color, false);
+        }
+        let area = area.intersect(self.clip());
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                if let Some(i) = self.at(x, y) {
+                    self.replace_cell(i, color);
+                }
+            }
+        }
     }
 
     fn fill_rect(&mut self, rect: PxRect, color: [u8; 4], selection: bool) {
@@ -329,7 +419,7 @@ impl ScenePainter<'_> {
         }
     }
 
-    fn gradient(&mut self, rect: PxRect, gradient: &LinearGradient) {
+    fn gradient(&mut self, rect: PxRect, gradient: &LinearGradient, replace: bool) {
         let area = self.area(rect).intersect(self.clip());
         if area.is_empty() || gradient.stops.is_empty() {
             return;
@@ -342,9 +432,18 @@ impl ScenePainter<'_> {
                 let fy = (((y - self.origin.1) as f32 + 0.5) * self.cell.1 - rect.y) / rect.h.max(1.0);
                 let t = if length > 0.0 { ((fx - gradient.from.0) * dx + (fy - gradient.from.1) * dy) / length } else { 0.0 };
                 let color = sample(&gradient.stops, t.clamp(0.0, 1.0));
-                self.fill(Area { x0: x, y0: y, x1: x + 1, y1: y + 1 }, color, true);
+                match self.at(x, y) {
+                    Some(i) if replace => self.replace_cell(i, color),
+                    _ => self.fill(Area { x0: x, y0: y, x1: x + 1, y1: y + 1 }, color, true),
+                }
             }
         }
+    }
+
+    fn replace_cell(&mut self, i: usize, color: [u8; 4]) {
+        self.grid.blank(i);
+        self.grid.bg_rgb[i] = blend(color, self.base);
+        self.grid.attrs[i] = 0;
     }
 
     fn border(&mut self, rect: PxRect, rounded: bool, color: [u8; 4]) {
@@ -460,33 +559,44 @@ impl ScenePainter<'_> {
         if cols <= 0 || rows <= 0 {
             return;
         }
-        let Some(rgba) = pixel_core::scaled_rgba(src, equal_to, cols as u32, rows as u32 * 2) else {
-            return;
-        };
-        let clip = self.clip();
-        for row in 0..rows {
-            for col in 0..cols {
-                let (x, y) = (area.x0 + col, area.y0 + row);
-                if !clip.contains(x, y) {
-                    continue;
+        let visible = area.intersect(self.clip());
+        let bounds = (self.grid.width as i32, self.grid.height as i32);
+        let mut paint = |rgba: &[u8], width: i32, height: i32| {
+            let sample = |i: i32, size: i32, extent: i32| {
+                ((2 * i as i64 + 1) * size as i64 / (2 * extent as i64)) as usize
+            };
+            for y in visible.y0..visible.y1 {
+                let row = y - area.y0;
+                for x in visible.x0..visible.x1 {
+                    let Some(i) = self.at(x, y) else { continue };
+                    let sx = sample(x - area.x0, width, cols);
+                    let pixel = |py: i32| {
+                        let sy = sample(py, height, rows * 2);
+                        let at = (sy * width as usize + sx) * 4;
+                        [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+                    };
+                    let under = self.grid.bg_rgb[i];
+                    let over = |p: [u8; 4]| {
+                        let inv = 255 - p[3] as u32;
+                        let mix = |s: u8, d: u8| (s as u32 + d as u32 * inv / 255).min(255) as u8;
+                        [mix(p[0], under[0]), mix(p[1], under[1]), mix(p[2], under[2])]
+                    };
+                    let (top, bottom) = (over(pixel(row * 2)), over(pixel(row * 2 + 1)));
+                    self.grid.fg_rgb[i] = top;
+                    self.grid.bg_rgb[i] = bottom;
+                    self.grid.attrs[i] = 0;
+                    self.grid.put(i, "▀", 1);
                 }
-                let Some(i) = self.at(x, y) else { continue };
-                let pixel = |py: i32| {
-                    let at = ((py * cols + col) * 4) as usize;
-                    [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
-                };
-                let under = self.grid.bg_rgb[i];
-                let over = |p: [u8; 4]| {
-                    let inv = 255 - p[3] as u32;
-                    let mix = |s: u8, d: u8| (s as u32 + d as u32 * inv / 255).min(255) as u8;
-                    [mix(p[0], under[0]), mix(p[1], under[1]), mix(p[2], under[2])]
-                };
-                let (top, bottom) = (over(pixel(row * 2)), over(pixel(row * 2 + 1)));
-                self.grid.fg_rgb[i] = top;
-                self.grid.bg_rgb[i] = bottom;
-                self.grid.attrs[i] = 0;
-                self.grid.put(i, "▀", 1);
             }
+        };
+        if cols > bounds.0 || rows > bounds.1 {
+            pixel_core::image_cache::with_image(src, equal_to, |image| {
+                paint(image.data(), image.width() as i32, image.height() as i32);
+            });
+        } else {
+            pixel_core::image_cache::with_scaled_image(src, cols as u32, rows as u32 * 2, [0.0; 4], equal_to, |image| {
+                paint(image.data(), cols, rows * 2);
+            });
         }
     }
 }

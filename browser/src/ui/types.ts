@@ -1,5 +1,8 @@
 import type { RefObject } from "react";
 import type {
+  DialogAnswer,
+  DialogRequest,
+  DialogType,
   DownloadProgress,
   DragEvent,
   MediaCapture,
@@ -8,6 +11,7 @@ import type {
   PermissionCheckAnswer,
   PermissionRequest,
   PointerEvent,
+  Page,
   WebViewHandle,
   WebViewState,
   ZoomDirection,
@@ -33,25 +37,42 @@ export interface PermissionPromptView {
   items: { icon: IconName; label: string }[];
 }
 
+export type DialogSource = { kind: "page" } | { kind: "site"; host: string } | { kind: "embedded"; host: string };
+
+export interface DialogView {
+  id: number;
+  type: DialogType;
+  source: DialogSource;
+  message: string;
+  text: string;
+  reload: boolean;
+}
+
 export interface PaletteView {
   index: number;
   items: { id: string; label: string; shortcut: string }[];
 }
 
-export type NewTabSuggestion =
-  | { kind: "search"; text: string }
-  | { kind: "app"; id: string; name: string };
+export interface NewTabResult {
+  text: string;
+  detail: string | null;
+  meta: string | null;
+  favicon: string | null;
+  icon: "search" | "globe" | "file" | "history";
+}
 
 export interface NewTabView {
-  suggestions: NewTabSuggestion[];
+  results: NewTabResult[];
   index: number;
   noTabs: boolean;
+  browsing: boolean;
+  query: string;
+  empty: string | null;
 }
 
 export interface TabRow {
   id: number;
   title: string;
-  renamed: boolean;
   renaming: boolean;
   favicon: string | null;
   active: boolean;
@@ -192,6 +213,8 @@ export interface ChromeActions {
   pageMenuClose(): void;
   pageMenuZoom(direction: ZoomDirection): void;
   permissionDecide(decision: PermissionDecision): void;
+  dialogAnswer(accepted: boolean, text?: string): void;
+  dialogText(text: string): void;
   toastDismiss(): void;
   clearDataToggle(kind: BrowsingDataKind): void;
   clearDataConfirm(): void;
@@ -229,9 +252,9 @@ export interface ChromeLayout {
 export interface TabView {
   id: number;
   url: string;
-  ref: RefObject<WebViewHandle>;
+  ref: RefObject<WebViewHandle | null>;
+  page: Page | null;
   active: boolean;
-  hidden: boolean;
   partition: string | null;
   proxy: string | null;
   preload: string | null;
@@ -247,6 +270,7 @@ export interface TabActions {
   pointer(id: number, event: PointerEvent): void;
   permissionRequest(id: number, request: PermissionRequest): Promise<boolean>;
   permissionCheck(check: PermissionCheck): PermissionCheckAnswer;
+  dialog(id: number, request: DialogRequest): Promise<DialogAnswer>;
 }
 
 export interface DevtoolsView {

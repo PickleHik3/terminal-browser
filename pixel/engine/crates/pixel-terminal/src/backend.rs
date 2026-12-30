@@ -3,19 +3,22 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use pixel_core::backend::{
-    Backend, ClipboardRead, Event, Frame, HostInfo, Metrics, Waker,
+    Backend, ClipboardRead, Event, Frame, HostInfo, Metrics, ProgramStatus, Waker,
 };
 use pixel_core::fonts::Font;
 use pixel_core::logging;
 use pixel_kitty::Wrapper;
+use pixel_kitty::native::TrackpadHelper;
 use serde_json::json;
 
 use crate::presenter::{CellsPresenter, KittyPresenter, Presenter};
-use crate::terminal::{self, Handoff, Retarget, SessionEnv, Terminal, WindowSize};
+use crate::terminal::{self, SessionEnv, Terminal, WindowSize};
 
 const CELL_REPLY_WAIT: Duration = Duration::from_millis(150);
 const COLOR_SETTLE_DELAY: Duration = Duration::from_millis(50);
 const COLOR_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+const FIRST_COLOR_RETRY: Duration = Duration::from_millis(500);
+const LAST_COLOR_RETRY: Duration = Duration::from_secs(8);
 const RELAYED_RESIZE_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
@@ -56,12 +59,13 @@ pub struct TerminalOptions {
     pub session_env: SessionEnv,
     pub watch_resize: bool,
     pub renderer: Renderer,
+    pub trackpad_helper: TrackpadHelper,
 }
 
 pub struct TerminalBackend {
     presenter: Box<dyn Presenter>,
     term: Terminal,
-    session_env: SessionEnv,
+    trackpad_helper: TrackpadHelper,
     window: (u32, u32),
     cell: (u32, u32),
     cell_estimate: Option<(u32, u32)>,
@@ -70,6 +74,7 @@ pub struct TerminalBackend {
     resized: Option<Metrics>,
     color_request_at: Option<Instant>,
     last_color_request: Option<Instant>,
+    color_retry: Option<(Instant, Duration)>,
     focused: bool,
     pointer: Option<(f32, f32)>,
     last_pointer_activity: Option<Instant>,
@@ -123,7 +128,7 @@ impl TerminalBackend {
         Ok(Self {
             presenter,
             term,
-            session_env: options.session_env,
+            trackpad_helper: options.trackpad_helper,
             window: (0, 0),
             cell: terminal::DEFAULT_CELL,
             cell_estimate: None,
@@ -132,6 +137,7 @@ impl TerminalBackend {
             resized: None,
             color_request_at: None,
             last_color_request: None,
+            color_retry: None,
             focused: true,
             pointer: None,
             last_pointer_activity: None,
@@ -171,22 +177,6 @@ impl TerminalBackend {
         if let Err(error) = self.presenter.overlay_font(font) {
             logging::warn("engine", format!("could not clear the presenter overlay: {error}"));
         }
-    }
-
-    pub fn retarget(&mut self, target: Retarget) -> io::Result<()> {
-        self.presenter.close(&mut self.term);
-        self.term.retarget(target)?;
-        self.presenter = self.presenter.renew(&mut self.term, &self.session_env)?;
-        self.presenter.start_input(&mut self.term);
-        let colors = self.term.query_colors()?;
-        self.queued.push_back(Event::Colors(colors));
-        self.cell_estimate = None;
-        let ws = self.term.size()?;
-        self.apply_window(&ws, "retarget")?;
-        if let Some(metrics) = self.resized.take() {
-            self.queued.push_back(Event::Resize(metrics));
-        }
-        Ok(())
     }
 
     fn apply_window(&mut self, ws: &WindowSize, source: &str) -> io::Result<()> {
@@ -268,14 +258,20 @@ impl TerminalBackend {
     }
 
     fn send_due_color_request(&mut self) -> io::Result<()> {
-        let Some(at) = self.color_request_at else {
-            return Ok(());
-        };
-        if Instant::now() < at {
+        let now = Instant::now();
+        let requested = self.color_request_at.is_some_and(|at| now >= at);
+        let retrying = self.color_retry.is_some_and(|(at, _)| now >= at);
+        if !requested && !retrying {
             return Ok(());
         }
-        self.color_request_at = None;
-        self.last_color_request = Some(Instant::now());
+        if requested {
+            self.color_request_at = None;
+        }
+        if let Some((_, delay)) = self.color_retry.filter(|_| retrying) {
+            let next = delay * 2;
+            self.color_retry = (next <= LAST_COLOR_RETRY).then_some((now + next, next));
+        }
+        self.last_color_request = Some(now);
         self.term.request_colors()
     }
 
@@ -289,16 +285,6 @@ impl TerminalBackend {
     fn translate(&mut self, event: terminal::Event) -> io::Result<Option<Event>> {
         Ok(match event {
             terminal::Event::HostClosed => Some(Event::Closed),
-            terminal::Event::Handoff(Handoff::Adopt { tty }) => Some(Event::Message(json!({
-                "type": "handoff",
-                "tty": tty,
-                "socket": null,
-            }))),
-            terminal::Event::Handoff(Handoff::Rejoin { socket }) => Some(Event::Message(json!({
-                "type": "handoff",
-                "tty": null,
-                "socket": socket,
-            }))),
             terminal::Event::Devtools => Some(Event::Message(json!({ "type": "devtools" }))),
             terminal::Event::Wheel { x, y, delta_x, delta_y, mods } => Some(Event::Wheel {
                 at: Some((x as f32, y as f32)),
@@ -320,6 +306,7 @@ impl TerminalBackend {
                 Some(Event::Touch(touch))
             }
             terminal::Event::Paste(text) => Some(Event::Paste(text)),
+            terminal::Event::ClipboardText(text) => Some(Event::ClipboardText(text)),
             terminal::Event::Focus(focused) => {
                 if focused {
                     self.presenter.focused(&mut self.term)?;
@@ -357,11 +344,15 @@ impl TerminalBackend {
                 self.presenter.terminal_caught_up();
                 None
             }
+            terminal::Event::ClipboardPaste { mimes, password, primary } => Some(Event::ClipboardPaste { mimes, password, primary }),
             terminal::Event::ColorSchemeChanged => {
                 self.schedule_color_request(COLOR_SETTLE_DELAY);
                 None
             }
             terminal::Event::Colors(colors) => {
+                if colors.background.is_some() {
+                    self.color_retry = None;
+                }
                 self.presenter.colors(colors);
                 Some(Event::Colors(colors))
             }
@@ -377,10 +368,13 @@ impl Backend for TerminalBackend {
         self.term.set_cell_size(cell);
         self.window = window_from(&ws, cell, self.presenter.whole_cells());
         self.cell = cell;
+        if colors.background.is_none() && !self.term.reports_color_scheme() {
+            self.color_retry = Some((Instant::now() + FIRST_COLOR_RETRY, FIRST_COLOR_RETRY));
+        }
         self.presenter.colors(colors);
         self.presenter.geometry(&ws, cell);
         self.cell_estimate = ws.cell_size();
-        self.presenter.start_input(&mut self.term);
+        self.presenter.start_input(&mut self.term, &self.trackpad_helper);
         logging::info(
             "engine",
             format!(
@@ -455,6 +449,7 @@ impl Backend for TerminalBackend {
     fn deadline(&self) -> Option<Instant> {
         [
             self.color_request_at,
+            self.color_retry.map(|(at, _)| at),
             self.awaiting_cell.as_ref().map(|(_, at)| *at),
             self.presenter.deadline(),
             self.term.relayed().then(|| Instant::now() + RELAYED_RESIZE_POLL),
@@ -492,6 +487,22 @@ impl Backend for TerminalBackend {
         self.term.set_title(text)
     }
 
+    fn set_status(&mut self, status: &ProgramStatus) -> io::Result<()> {
+        self.term.set_status(status)
+    }
+
+    fn report_resume(&mut self, body: &str) -> io::Result<()> {
+        self.term.report_resume(body)
+    }
+
+    fn pointer(&self) -> pixel_core::device::Pointer {
+        if self.term.reports_pixel_mouse() {
+            pixel_core::device::Pointer::Precise
+        } else {
+            pixel_core::device::Pointer::Coarse
+        }
+    }
+
     fn set_pointer_shape(&mut self, shape: &str) -> io::Result<()> {
         let drawn = self.presenter.pointer_shape(shape);
         self.term.set_pointer_shape(shape, drawn)
@@ -505,7 +516,7 @@ impl Backend for TerminalBackend {
         match read {
             ClipboardRead::Text => self.term.request_clipboard(),
             ClipboardRead::Types => self.term.request_clipboard_types(),
-            ClipboardRead::Item(mime) => self.term.request_clipboard_data(mime),
+            ClipboardRead::Item { mime, password, primary } => self.term.request_clipboard_data(mime, password, primary),
         }
     }
 
@@ -515,6 +526,9 @@ impl Backend for TerminalBackend {
 
     #[cfg(not(target_os = "android"))]
     fn system_clipboard(&self) -> Option<std::sync::Arc<dyn pixel_core::backend::SystemClipboard>> {
+        if crate::system_clipboard::on_another_machine() {
+            return None;
+        }
         Some(std::sync::Arc::new(crate::system_clipboard::Arboard))
     }
 
@@ -523,6 +537,9 @@ impl Backend for TerminalBackend {
         info.insert("kittyKeyboard".into(), self.term.kitty_keyboard().into());
         info.insert("hosted".into(), self.term.is_hosted().into());
         info.insert("renderer".into(), self.presenter.name().into());
+        if let Some(terminal) = self.presenter.terminal() {
+            info.insert("terminal".into(), terminal.into());
+        }
         info
     }
 }

@@ -1,17 +1,7 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { tempRoot } from "shared";
 import { urlHost } from "../url";
-
-// Android has a /tmp that apps can't write to; Termux's own is in TMPDIR.
-export function tempRoot(): string {
-  try {
-    fs.accessSync("/tmp", fs.constants.W_OK | fs.constants.X_OK);
-    return "/tmp";
-  } catch {
-    return os.tmpdir();
-  }
-}
 
 export function stampedName(pageUrl: string): string {
   const now = new Date();

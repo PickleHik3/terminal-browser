@@ -1,7 +1,8 @@
 use super::*;
 use crate::desc::Desc;
+use crate::device::Pointer;
 use crate::text_input::{MARK_CHAR, Mark};
-use crate::style::{Align, Edges, Paint, Position};
+use crate::style::{Align, Edges, Inset, Paint, Position};
 
 static FONT_BYTES: &[u8] =
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -144,7 +145,7 @@ fn pointer_shape_resolves_explicit_shapes_then_inputs_then_selectable_text() {
 }
 
 #[test]
-fn pointer_hit_prefers_the_topmost_pointer_surface() {
+fn the_hit_path_starts_at_the_topmost_node_and_skips_siblings_under_it() {
     let mut tree = Tree::new((200.0, 100.0));
     let bottom = tree.create(Props {
         style: Style {
@@ -168,12 +169,12 @@ fn pointer_hit_prefers_the_topmost_pointer_surface() {
     tree.append(tree.root(), bottom);
     tree.append(tree.root(), top);
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
-    assert_eq!(tree.hit_pointer(10.0, 10.0), Some(top));
-    assert_eq!(tree.hit_pointer(100.0, 50.0), Some(bottom));
+    assert_eq!(tree.hit_path(10.0, 10.0), vec![top, tree.root()]);
+    assert_eq!(tree.hit_path(100.0, 50.0), vec![bottom, tree.root()]);
 }
 
 #[test]
-fn pointer_hit_stops_at_a_drag_surface_drawn_over_it() {
+fn a_node_drawn_over_another_takes_its_place_on_the_hit_path() {
     let mut tree = Tree::new((200.0, 100.0));
     let page = tree.create(Props {
         style: Style {
@@ -197,9 +198,175 @@ fn pointer_hit_stops_at_a_drag_surface_drawn_over_it() {
     tree.append(tree.root(), page);
     tree.append(tree.root(), canvas);
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
-    assert_eq!(tree.hit_pointer(10.0, 10.0), None);
-    assert_eq!(tree.hit_drag(10.0, 10.0), Some(canvas));
-    assert_eq!(tree.hit_pointer(100.0, 50.0), Some(page));
+    assert_eq!(tree.hit_path(10.0, 10.0), vec![canvas, tree.root()]);
+    assert_eq!(tree.hit_path(100.0, 50.0), vec![page, tree.root()]);
+}
+
+fn overlapped_by_a_later_sibling(spill: Style) -> (Tree, NodeId, NodeId) {
+    let mut tree = Tree::new((200.0, 100.0));
+    let block = |height| Style { width: Dimension::Px(200.0), height: Dimension::Px(height), flex_shrink: 0.0, ..Style::default() };
+    let card = tree.create(Props { style: block(40.0), ..Props::default() });
+    let spill = tree.create(Props { style: spill, clickable: true, ..Props::default() });
+    let next = tree.create(Props { style: block(40.0), clickable: true, ..Props::default() });
+    tree.append(tree.root(), card);
+    tree.append(card, spill);
+    tree.append(tree.root(), next);
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    (tree, spill, next)
+}
+
+#[test]
+fn an_absolute_child_stacks_above_a_later_normal_flow_sibling_of_its_parent() {
+    let (tree, strip, next) = overlapped_by_a_later_sibling(Style {
+        position: Position::Absolute,
+        inset: Inset { top: Some(InsetValue::Px(30.0)), left: Some(InsetValue::Px(0.0)), ..Inset::default() },
+        width: Dimension::Px(200.0),
+        height: Dimension::Px(20.0),
+        ..Style::default()
+    });
+    let card = tree.parent(strip).unwrap();
+    assert_eq!(tree.hit_path(10.0, 45.0), vec![strip, card, tree.root()]);
+    assert_eq!(tree.hit_path(10.0, 60.0), vec![next, tree.root()]);
+    assert_eq!(tree.paint_children(tree.root()).collect::<Vec<_>>(), vec![card, next, strip]);
+    assert!(tree.drawn_after(strip, next));
+}
+
+#[test]
+fn a_normal_flow_child_that_overflows_its_parent_stays_under_a_later_sibling() {
+    let (tree, spill, next) = overlapped_by_a_later_sibling(Style {
+        width: Dimension::Px(200.0),
+        height: Dimension::Px(60.0),
+        flex_shrink: 0.0,
+        ..Style::default()
+    });
+    let card = tree.parent(spill).unwrap();
+    assert_eq!(tree.hit_path(10.0, 45.0), vec![next, tree.root()]);
+    assert_eq!(tree.hit_path(10.0, 20.0), vec![spill, card, tree.root()]);
+    assert_eq!(tree.paint_children(tree.root()).collect::<Vec<_>>(), vec![card, next]);
+    assert!(!tree.drawn_after(spill, next));
+}
+
+fn overlapping(z: [i32; 3]) -> (Tree, [NodeId; 3]) {
+    let mut tree = Tree::new((200.0, 100.0));
+    let ids = z.map(|z_index| {
+        let id = tree.create(Props {
+            style: Style {
+                position: Position::Absolute,
+                z_index,
+                inset: Inset { top: Some(InsetValue::Px(0.0)), left: Some(InsetValue::Px(0.0)), ..Inset::default() },
+                width: Dimension::Px(100.0),
+                height: Dimension::Px(50.0),
+                ..Style::default()
+            },
+            clickable: true,
+            ..Props::default()
+        });
+        tree.append(tree.root(), id);
+        id
+    });
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    (tree, ids)
+}
+
+#[test]
+fn z_index_paints_and_hit_tests_higher_positioned_nodes_above_later_ones() {
+    let (tree, [high, low, mid]) = overlapping([2, 0, 1]);
+    assert_eq!(tree.paint_children(tree.root()).collect::<Vec<_>>(), vec![low, mid, high]);
+    assert_eq!(tree.hit_path(10.0, 10.0), vec![high, tree.root()]);
+    assert!(tree.drawn_after(high, mid));
+    assert!(tree.drawn_after(mid, low));
+}
+
+#[test]
+fn equal_z_index_keeps_tree_order() {
+    let (tree, [a, b, c]) = overlapping([1, 1, 0]);
+    assert_eq!(tree.paint_children(tree.root()).collect::<Vec<_>>(), vec![c, a, b]);
+    assert_eq!(tree.hit_path(10.0, 10.0), vec![b, tree.root()]);
+}
+
+#[test]
+fn a_negative_z_index_paints_under_normal_flow_siblings() {
+    let (mut tree, [under, _, _]) = overlapping([-1, 0, 0]);
+    let flow = tree.create(Props {
+        style: Style { width: Dimension::Px(200.0), height: Dimension::Px(100.0), ..Style::default() },
+        clickable: true,
+        ..Props::default()
+    });
+    tree.append(tree.root(), flow);
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    let order: Vec<NodeId> = tree.paint_children(tree.root()).collect();
+    assert_eq!(&order[..2], &[under, flow]);
+    assert!(tree.drawn_after(flow, under));
+}
+
+#[test]
+fn a_sticky_header_with_a_higher_z_index_paints_over_sticky_rows_further_down() {
+    let mut tree = Tree::new((200.0, 100.0));
+    let sticky = |z_index| Style {
+        position: Position::Sticky,
+        z_index,
+        inset: Inset { top: Some(InsetValue::Px(0.0)), ..Inset::default() },
+        width: Dimension::Px(200.0),
+        height: Dimension::Px(20.0),
+        flex_shrink: 0.0,
+        ..Style::default()
+    };
+    let header = tree.create(Props { style: sticky(1), ..Props::default() });
+    let section = tree.create(Props { style: Style { flex_direction: FlexDirection::Column, ..Style::default() }, ..Props::default() });
+    let row = tree.create(Props { style: sticky(0), ..Props::default() });
+    tree.append(tree.root(), header);
+    tree.append(tree.root(), section);
+    tree.append(section, row);
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert_eq!(tree.paint_children(tree.root()).collect::<Vec<_>>(), vec![section, row, header]);
+    assert!(tree.drawn_after(header, row));
+}
+
+#[test]
+fn z_index_only_orders_nodes_inside_the_same_stacking_ancestor() {
+    let mut tree = Tree::new((200.0, 100.0));
+    let absolute = |z_index| Style {
+        position: Position::Absolute,
+        z_index,
+        inset: Inset { top: Some(InsetValue::Px(0.0)), left: Some(InsetValue::Px(0.0)), ..Inset::default() },
+        width: Dimension::Px(100.0),
+        height: Dimension::Px(50.0),
+        ..Style::default()
+    };
+    let low = tree.create(Props { style: absolute(0), ..Props::default() });
+    let inner = tree.create(Props { style: absolute(100), clickable: true, ..Props::default() });
+    let top = tree.create(Props { style: absolute(1), clickable: true, ..Props::default() });
+    tree.append(tree.root(), low);
+    tree.append(low, inner);
+    tree.append(tree.root(), top);
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert_eq!(tree.hit_path(10.0, 10.0), vec![top, tree.root()]);
+    assert!(tree.drawn_after(top, inner));
+}
+
+#[test]
+fn nodes_that_ignore_the_pointer_let_it_through_to_what_is_under_them() {
+    let mut tree = Tree::new((200.0, 100.0));
+    let page = tree.create(Props {
+        style: Style { width: Dimension::Px(200.0), height: Dimension::Px(100.0), ..Style::default() },
+        clickable: true,
+        ..Props::default()
+    });
+    let fade = tree.create(Props {
+        style: Style {
+            position: Position::Absolute,
+            width: Dimension::Px(50.0),
+            height: Dimension::Px(50.0),
+            hit_testable: Some(false),
+            ..Style::default()
+        },
+        ..Props::default()
+    });
+    tree.append(tree.root(), page);
+    tree.append(tree.root(), fade);
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert_eq!(tree.hit_path(10.0, 10.0), vec![page, tree.root()]);
+    assert_eq!(tree.hit_click(10.0, 10.0), Some(page));
 }
 
 #[test]
@@ -229,12 +396,11 @@ fn touch_hit_is_the_pointer_surface_only_when_it_takes_touches() {
     tree.append(tree.root(), panel);
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
     assert_eq!(tree.hit_touch(100.0, 50.0), Some(page));
-    assert_eq!(tree.hit_pointer(10.0, 10.0), Some(panel));
     assert_eq!(tree.hit_touch(10.0, 10.0), None);
 }
 
 #[test]
-fn context_menu_hit_falls_through_children_to_the_nearest_listener() {
+fn the_hit_path_reaches_every_listener_above_the_target() {
     let mut tree = Tree::new((200.0, 100.0));
     let tab = tree.create(Props {
         style: Style {
@@ -258,9 +424,12 @@ fn context_menu_hit_falls_through_children_to_the_nearest_listener() {
     tree.append(tree.root(), tab);
     tree.append(tab, close);
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
-    assert_eq!(tree.hit_context_menu(10.0, 10.0), Some(tab));
-    assert_eq!(tree.hit_context_menu(80.0, 30.0), Some(tab));
-    assert_eq!(tree.hit_context_menu(150.0, 80.0), None);
+    let menus = |x, y| tree.path_where(&tree.hit_path(x, y), |n| n.context_menu_events);
+    assert_eq!(tree.hit_path(10.0, 10.0), vec![close, tab, tree.root()]);
+    assert_eq!(menus(10.0, 10.0), vec![tab]);
+    assert_eq!(menus(80.0, 30.0), vec![tab]);
+    assert!(menus(150.0, 80.0).is_empty());
+    assert_eq!(tree.path_where(&tree.hit_path(10.0, 10.0), |n| n.clickable), vec![close, tab]);
 }
 
 fn scroller(clickable_second: bool) -> Vec<Desc> {
@@ -315,7 +484,7 @@ fn scrolled_out_children_do_not_take_clicks() {
     let mut tree = tree_of((40.0, 40.0), scroller(true));
     let id = tree.find("scroller").unwrap();
     tree.scroll_state_mut(id, Axis::Y).unwrap().position = 40.0;
-    tree.mark_place();
+    tree.invalidate(id, Invalidation::Place);
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
     let hit = tree.hit_click(5.0, 35.0).unwrap();
     assert_eq!(
@@ -394,6 +563,126 @@ fn a_block_caret_stays_on_the_line_when_the_input_is_only_as_wide_as_its_text() 
 }
 
 #[test]
+fn a_bar_caret_after_text_that_fills_its_row_stays_inside_the_input() {
+    let fonts = [font()];
+    let advance = crate::text_metrics::measure_text(&fonts[0], "a", 16.0);
+    for nudge in [0.0, 0.2, 0.4] {
+        let width = 8.0 + (12.0 * advance).floor() + nudge;
+        let mut desc = editor_with_caret("", CaretShape::Bar);
+        desc[0].style.width = Dimension::Px(width);
+        desc[0].children[0].style.width = Dimension::Px(width);
+        let tree = tree_of((400.0, 300.0), desc);
+        let id = tree.find("in").unwrap();
+        let rect = tree.rect(id).unwrap();
+        let geometry = tree.input_geometry(id).unwrap();
+        let text = "a".repeat(12);
+        assert_eq!(geometry.caret_rect(&text, &[], 11, &fonts).y, geometry.origin.1, "the row holds all 12 characters at width {width}");
+        let end = geometry.caret_rect(&text, &[], 12, &fonts);
+        assert_eq!(end.y, geometry.origin.1);
+        assert!(end.x + end.w <= rect.x + rect.w - 4.0, "caret {end:?} stays inside {rect:?}");
+    }
+}
+
+#[test]
+fn a_block_caret_at_the_end_of_a_full_row_stays_inside_a_padded_input() {
+    let fonts = [font()];
+    let full = "yeah make a pr so that errors will show properly thats first step, okay";
+    for step in 0..40 {
+        let width = 150.0 + step as f32 * 1.37;
+        for n in 1..=full.len() {
+            let text = &full[..n];
+            let mut desc = editor_with_caret(text, CaretShape::Block);
+            desc[0].style.width = Dimension::Px(width);
+            desc[0].style.height = Dimension::Auto;
+            desc[0].style.flex_direction = FlexDirection::Column;
+            let tree = tree_of((400.0, 300.0), desc);
+            let id = tree.find("in").unwrap();
+            let rect = tree.rect(id).unwrap();
+            let caret = tree.input_geometry(id).unwrap().caret_rect(text, &[], n, &fonts);
+            assert!(caret.y + caret.h <= rect.y + rect.h - 4.0 + 0.5, "caret after {text:?} at width {width} falls below the input: {caret:?} in {rect:?}");
+        }
+    }
+}
+
+#[test]
+fn a_block_caret_with_no_reserved_row_stays_at_the_end_of_its_row() {
+    let fonts = [font()];
+    let text = "aaaa";
+    let advance = crate::text_metrics::measure_text(&fonts[0], "a", 16.0);
+    let room = 5.0 * advance - 0.5;
+    let geometry = InputGeometry {
+        origin: (0.0, 0.0),
+        font: 0,
+        px: 16.0,
+        caret: CaretShape::Block,
+        max_width: Some(room),
+        height: line_height(&fonts[0], 16.0),
+    };
+    let caret = geometry.caret_rect(text, &[], text.len(), &fonts);
+    assert_eq!(caret.y, 0.0);
+    assert!(caret.x + caret.w <= room, "{caret:?} fits in {room}");
+}
+
+#[test]
+fn styled_runs_leave_room_for_a_mark_and_carry_it() {
+    let fonts = [font()];
+    let text = format!("ab{MARK_CHAR}cd");
+    let after_mark = 2 + MARK_CHAR.len_utf8();
+    let span = |start: usize, end: usize| TextSpan { start, end, color: [1, 2, 3, 255], ..TextSpan::default() };
+    let mut tree = Tree::new((400.0, 100.0));
+    let holder = tree.create(Props {
+        style: Style {
+            width: Dimension::Px(400.0),
+            height: Dimension::Px(100.0),
+            ..Style::default()
+        },
+        ..Props::default()
+    });
+    tree.append(tree.root(), holder);
+    let label = tree.create(Props {
+        text: Some(text.clone()),
+        marks: vec![(7, 2)],
+        spans: vec![span(0, 2), span(2, after_mark), span(after_mark, text.len())],
+        ..Props::default()
+    });
+    tree.append(holder, label);
+    let widget = tree.create(Props {
+        style: Style {
+            width: Dimension::Px(40.0),
+            height: Dimension::Px(10.0),
+            ..Style::default()
+        },
+        mark: Some(7),
+        ..Props::default()
+    });
+    tree.append(label, widget);
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+
+    fn texts(item: &crate::scene::Item, out: &mut Vec<crate::scene::Text>) {
+        for op in item.ops.iter().chain(&item.inner).chain(&item.after) {
+            if let crate::scene::Op::Text(text) = op {
+                out.push(text.clone());
+            }
+        }
+        for child in &item.children {
+            texts(child, out);
+        }
+    }
+    let scene = crate::record::record_scene(&tree, &fonts);
+    let mut runs = Vec::new();
+    texts(&scene.root, &mut runs);
+    let run = |wanted: &str| runs.iter().find(|run| run.text == wanted).unwrap_or_else(|| panic!("no run {wanted:?} in {runs:?}"));
+    let ab = run("ab");
+    let marked = run(&MARK_CHAR.to_string());
+    let cd = run("cd");
+    assert_eq!(marked.width, 40.0, "the mark's run is as wide as the widget");
+    assert_eq!(marked.marks, vec![Mark { id: 7, offset: 0, advance: 40.0, data: None }], "the run carries the mark at its own offset");
+    assert!((cd.x - (ab.x + ab.width + 40.0)).abs() < 0.01, "text after the mark starts past the widget: {} vs {}", cd.x, ab.x + ab.width + 40.0);
+    let rect = tree.rect(widget).unwrap();
+    assert!((rect.x - marked.x).abs() < 0.5, "the widget sits where its run starts: {} vs {}", rect.x, marked.x);
+}
+
+#[test]
 fn a_block_caret_on_a_mark_is_as_wide_as_the_mark() {
     let fonts = [font()];
     let marks = [Mark { id: 1, offset: 1, advance: 40.0, data: None }];
@@ -404,6 +693,7 @@ fn a_block_caret_on_a_mark_is_as_wide_as_the_mark() {
         px: 16.0,
         caret: CaretShape::Block,
         max_width: None,
+        height: f32::INFINITY,
     };
     assert_eq!(geometry.caret_rect(&text, &marks, 1, &fonts).w, 40.0);
 }
@@ -640,7 +930,7 @@ fn queries_between_removal_and_flush_skip_dead_ids() {
     tree.reconcile(Desc::default());
     // No flush yet: the paint lists still hold the removed id.
     assert!(tree.hit_click(50.0, 50.0).is_none());
-    assert!(tree.hover_at(50.0, 50.0).is_none());
+    assert_eq!(tree.hit_path(50.0, 50.0), vec![tree.root()]);
     assert!(tree.hit_target(50.0, 50.0).is_none());
     assert!(tree.scroll_area_at(50.0, 50.0).is_none());
 }
@@ -756,7 +1046,7 @@ fn shrinking_content_clamps_the_scroll_position() {
     let state = tree.scroll_state_mut(id, Axis::Y).unwrap();
     state.position = 40.0;
     state.set_target(40.0);
-    tree.mark_place();
+    tree.invalidate(id, Invalidation::Place);
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
     assert_eq!(tree.scroll_state(id, Axis::Y).unwrap().position, 40.0);
 
@@ -862,6 +1152,33 @@ fn scroll_range_follows_content_height_and_no_overflow_hides_the_bar() {
         0.0,
         "thumb position maps back to scroll offsets"
     );
+}
+
+#[test]
+fn text_that_ellipsizes_shrinks_in_a_row_and_other_text_holds_its_width() {
+    let long = "Bash(cd ~/terminal-projects/pixelcode && pnpm typecheck && pnpm build)";
+    let line = |key: &str, ellipsis: Option<crate::style::Ellipsis>, min_width: Dimension| Desc {
+        style: Style {
+            flex_direction: FlexDirection::Row,
+            width: Dimension::Px(100.0),
+            overflow: Overflow::Hidden,
+            ..Style::default()
+        },
+        children: vec![Desc { text: Some(long.into()), key: Some(key.into()), style: Style { wrap: false, ellipsis, min_width, ..Style::default() }, ..Desc::default() }],
+        ..Desc::default()
+    };
+    let tree = tree_of(
+        (400.0, 200.0),
+        vec![
+            line("cut", Some(crate::style::Ellipsis::default()), Dimension::Auto),
+            line("plain", None, Dimension::Auto),
+            line("floor", Some(crate::style::Ellipsis::default()), Dimension::Px(150.0)),
+        ],
+    );
+    let width = |key: &str| tree.rect(tree.find(key).unwrap()).unwrap().w;
+    assert_eq!(width("cut"), 100.0);
+    assert!(width("plain") > 100.0, "text without an ellipsis keeps its whole width");
+    assert_eq!(width("floor"), 150.0, "an explicit minWidth still holds");
 }
 
 #[test]
@@ -1007,7 +1324,7 @@ fn doc_selection_spans_text_nodes_in_document_order() {
     let mut tree = tree_of((400.0, 200.0), labels("first line", "second line"));
     let a = tree.find("a").unwrap();
     let b = tree.find("b").unwrap();
-    assert!(tree.doc_select_down(point_at(&tree, a, 6, &fonts), &fonts));
+    assert!(tree.doc_select_down(point_at(&tree, a, 6, &fonts), Pointer::Precise, &fonts));
     tree.doc_select_drag(point_at(&tree, b, 6, &fonts), &fonts);
     tree.doc_select_up();
     assert_eq!(tree.doc_selection_range(a), Some(6..10));
@@ -1018,7 +1335,7 @@ fn doc_selection_spans_text_nodes_in_document_order() {
         "no bands without a unified ancestor"
     );
 
-    assert!(tree.doc_select_down(point_at(&tree, b, 6, &fonts), &fonts));
+    assert!(tree.doc_select_down(point_at(&tree, b, 6, &fonts), Pointer::Precise, &fonts));
     tree.doc_select_drag(point_at(&tree, a, 6, &fonts), &fonts);
     assert_eq!(tree.doc_selection_range(a), Some(6..10), "backwards drag");
     assert_eq!(tree.doc_selection_range(b), Some(0..6));
@@ -1031,11 +1348,96 @@ fn a_click_on_text_places_the_caret_without_putting_the_whole_tree_in_paint_orde
     let a = tree.find("a").unwrap();
     tree.order_stale = true;
     tree.doc_collapse();
-    assert!(tree.doc_select_down_near((399.0, 199.0), &fonts), "a click below the text starts at its end");
-    assert!(tree.doc_select_down(point_at(&tree, a, 5, &fonts), &fonts));
+    assert!(tree.doc_select_down_near((399.0, 199.0), Pointer::Precise, &fonts), "a click below the text starts at its end");
+    assert!(tree.doc_select_down(point_at(&tree, a, 5, &fonts), Pointer::Precise, &fonts));
     assert!(tree.order_stale);
     tree.doc_select_drag(point_at(&tree, a, 9, &fonts), &fonts);
     assert_eq!(tree.doc_selected_text().as_deref(), Some("ar b"));
+}
+
+fn cell_center(tree: &Tree, id: NodeId, index: usize, fonts: &[crate::fonts::Font]) -> (f32, f32) {
+    let geometry = tree.text_geometry(id).unwrap();
+    let text = tree.text_of(id).unwrap();
+    let left = geometry.caret_rect(text, &[], index, fonts);
+    let right = geometry.caret_rect(text, &[], index + 1, fonts);
+    ((left.x + right.x) / 2.0 + 0.25, left.y + left.h / 2.0)
+}
+
+#[test]
+fn a_cell_drag_forward_includes_the_character_it_started_on() {
+    let fonts = [font()];
+    let mut tree = tree_of((400.0, 200.0), labels("select these words", "x"));
+    let a = tree.find("a").unwrap();
+    assert!(tree.doc_select_down(cell_center(&tree, a, 0, &fonts), Pointer::Coarse, &fonts));
+    tree.doc_select_drag(cell_center(&tree, a, 5, &fonts), &fonts);
+    tree.doc_select_up();
+    assert_eq!(tree.doc_selected_text().as_deref(), Some("select"));
+}
+
+#[test]
+fn a_cell_drag_backward_includes_the_character_it_ends_on() {
+    let fonts = [font()];
+    let mut tree = tree_of((400.0, 200.0), labels("select these words", "x"));
+    let a = tree.find("a").unwrap();
+    assert!(tree.doc_select_down(cell_center(&tree, a, 5, &fonts), Pointer::Coarse, &fonts));
+    tree.doc_select_drag(cell_center(&tree, a, 0, &fonts), &fonts);
+    assert_eq!(tree.doc_selected_text().as_deref(), Some("select"));
+    let sel = tree.doc_selection().unwrap();
+    assert_eq!((sel.anchor.offset, sel.focus.offset), (6, 0), "the anchor stays after the pressed character");
+}
+
+#[test]
+fn a_cell_drag_across_text_nodes_includes_both_end_characters() {
+    let fonts = [font()];
+    let mut tree = tree_of((400.0, 200.0), labels("first line", "second line"));
+    let a = tree.find("a").unwrap();
+    let b = tree.find("b").unwrap();
+    assert!(tree.doc_select_down(cell_center(&tree, a, 6, &fonts), Pointer::Coarse, &fonts));
+    tree.doc_select_drag(cell_center(&tree, b, 5, &fonts), &fonts);
+    assert_eq!(tree.doc_selected_text().as_deref(), Some("line\nsecond"));
+    assert!(tree.doc_select_down(cell_center(&tree, b, 5, &fonts), Pointer::Coarse, &fonts));
+    tree.doc_select_drag(cell_center(&tree, a, 6, &fonts), &fonts);
+    assert_eq!(tree.doc_selected_text().as_deref(), Some("line\nsecond"));
+}
+
+#[test]
+fn a_cell_drag_back_onto_its_first_cell_selects_nothing() {
+    let fonts = [font()];
+    let mut tree = tree_of((400.0, 200.0), labels("select these words", "x"));
+    let a = tree.find("a").unwrap();
+    let press = cell_center(&tree, a, 2, &fonts);
+    assert!(tree.doc_select_down(press, Pointer::Coarse, &fonts));
+    tree.doc_select_drag(cell_center(&tree, a, 4, &fonts), &fonts);
+    assert_eq!(tree.doc_selected_text().as_deref(), Some("lec"));
+    tree.doc_select_drag(press, &fonts);
+    assert_eq!(tree.doc_selected_text(), None);
+}
+
+#[test]
+fn cell_clicks_place_the_caret_and_select_words_as_precise_clicks_do() {
+    let fonts = [font()];
+    for pointer in [Pointer::Precise, Pointer::Coarse] {
+        let mut tree = tree_of((400.0, 200.0), labels("foo bar baz", "x"));
+        let a = tree.find("a").unwrap();
+        let point = cell_center(&tree, a, 5, &fonts);
+        assert!(tree.doc_select_down(point, pointer, &fonts));
+        tree.doc_select_up();
+        let sel = tree.doc_selection().unwrap();
+        assert!(sel.is_collapsed());
+        assert_eq!(sel.focus.offset, 6, "{pointer:?}: a click at a character's middle places the caret after it");
+        tree.doc_select_down(point, pointer, &fonts);
+        assert_eq!(tree.doc_selected_text().as_deref(), Some("bar"), "{pointer:?}");
+    }
+}
+
+#[test]
+fn a_precise_drag_still_starts_at_the_nearest_edge() {
+    let fonts = [font()];
+    let mut tree = tree_of((400.0, 200.0), labels("select these words", "x"));
+    let a = tree.find("a").unwrap();
+    assert!(tree.doc_select_down(cell_center(&tree, a, 0, &fonts), Pointer::Precise, &fonts));
+    tree.doc_select_drag(cell_center(&tree, a, 5, &fonts), &fonts);
+    assert_eq!(tree.doc_selected_text().as_deref(), Some("elect"));
 }
 
 #[test]
@@ -1044,11 +1446,11 @@ fn chained_clicks_on_text_select_word_then_line() {
     let mut tree = tree_of((400.0, 200.0), labels("foo bar baz", "x"));
     let a = tree.find("a").unwrap();
     let point = point_at(&tree, a, 5, &fonts);
-    assert!(tree.doc_select_down(point, &fonts));
+    assert!(tree.doc_select_down(point, Pointer::Precise, &fonts));
     assert_eq!(tree.doc_selection_range(a), None, "single click places");
-    tree.doc_select_down(point, &fonts);
+    tree.doc_select_down(point, Pointer::Precise, &fonts);
     assert_eq!(tree.doc_selected_text().as_deref(), Some("bar"));
-    tree.doc_select_down(point, &fonts);
+    tree.doc_select_down(point, Pointer::Precise, &fonts);
     assert_eq!(tree.doc_selected_text().as_deref(), Some("foo bar baz"));
 }
 
@@ -1093,7 +1495,7 @@ fn clickable_and_optout_subtrees_are_not_selectable() {
         "the clickable ancestor still owns the click"
     );
     assert!(
-        tree.doc_select_down(p, &fonts),
+        tree.doc_select_down(p, Pointer::Precise, &fonts),
         "but its label still takes a selection gesture"
     );
     let p = at(&tree, c);
@@ -1102,7 +1504,7 @@ fn clickable_and_optout_subtrees_are_not_selectable() {
         None,
         "selectable: false opts the subtree out"
     );
-    assert!(!tree.doc_select_down(p, &fonts));
+    assert!(!tree.doc_select_down(p, Pointer::Precise, &fonts));
 }
 
 #[test]
@@ -1111,7 +1513,7 @@ fn structural_changes_drop_the_doc_selection() {
     let mut tree = tree_of((400.0, 200.0), labels("first", "second"));
     let a = tree.find("a").unwrap();
     let b = tree.find("b").unwrap();
-    tree.doc_select_down(point_at(&tree, a, 1, &fonts), &fonts);
+    tree.doc_select_down(point_at(&tree, a, 1, &fonts), Pointer::Precise, &fonts);
     tree.doc_select_drag(point_at(&tree, b, 3, &fonts), &fonts);
     assert!(tree.doc_selected_text().is_some());
     tree.remove(b);
@@ -1120,7 +1522,7 @@ fn structural_changes_drop_the_doc_selection() {
     let mut tree = tree_of((400.0, 200.0), labels("first", "second"));
     let a = tree.find("a").unwrap();
     let b = tree.find("b").unwrap();
-    tree.doc_select_down(point_at(&tree, a, 1, &fonts), &fonts);
+    tree.doc_select_down(point_at(&tree, a, 1, &fonts), Pointer::Precise, &fonts);
     tree.doc_select_drag(point_at(&tree, b, 3, &fonts), &fonts);
     tree.update(
         a,
@@ -1134,11 +1536,95 @@ fn structural_changes_drop_the_doc_selection() {
 }
 
 #[test]
+fn appended_text_keeps_the_doc_selection() {
+    let fonts = [font()];
+    let mut tree = tree_of((400.0, 200.0), labels("first", "second"));
+    let a = tree.find("a").unwrap();
+    let b = tree.find("b").unwrap();
+    tree.doc_select_down(point_at(&tree, a, 1, &fonts), Pointer::Precise, &fonts);
+    tree.doc_select_drag(point_at(&tree, b, 3, &fonts), &fonts);
+    tree.doc_select_up();
+    tree.update(
+        b,
+        Props {
+            key: Some("b".into()),
+            text: Some("second and more".into()),
+            ..Props::default()
+        },
+    );
+    assert_eq!(tree.doc_selected_text().as_deref(), Some("irst\nsec"));
+}
+
+#[test]
+fn appended_text_inside_a_selection_drops_it() {
+    let fonts = [font()];
+    for backward in [false, true] {
+        let mut tree = tree_of((400.0, 200.0), labels("first", "second"));
+        let a = tree.find("a").unwrap();
+        let b = tree.find("b").unwrap();
+        let (from, to) = if backward { ((b, 3), (a, 1)) } else { ((a, 1), (b, 3)) };
+        tree.doc_select_down(point_at(&tree, from.0, from.1, &fonts), Pointer::Precise, &fonts);
+        tree.doc_select_drag(point_at(&tree, to.0, to.1, &fonts), &fonts);
+        tree.doc_select_up();
+        tree.update(
+            a,
+            Props {
+                key: Some("a".into()),
+                text: Some("first words".into()),
+                ..Props::default()
+            },
+        );
+        assert!(tree.doc_selection().is_none(), "backward: {backward}");
+    }
+}
+
+#[test]
+fn appended_text_keeps_a_drag_going() {
+    let fonts = [font()];
+    let mut tree = tree_of((400.0, 200.0), labels("first", "x"));
+    let a = tree.find("a").unwrap();
+    tree.doc_select_down(point_at(&tree, a, 0, &fonts), Pointer::Precise, &fonts);
+    tree.doc_select_drag(point_at(&tree, a, 2, &fonts), &fonts);
+    tree.update(
+        a,
+        Props {
+            key: Some("a".into()),
+            text: Some("first words".into()),
+            ..Props::default()
+        },
+    );
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert!(tree.doc_selecting());
+    tree.doc_select_drag(point_at(&tree, a, 4, &fonts), &fonts);
+    assert_eq!(tree.doc_selected_text().as_deref(), Some("firs"));
+}
+
+#[test]
+fn a_text_change_under_a_cell_drag_ends_the_drag() {
+    let fonts = [font()];
+    let mut tree = tree_of((400.0, 200.0), labels("abc", "x"));
+    let a = tree.find("a").unwrap();
+    assert!(tree.doc_select_down(cell_center(&tree, a, 1, &fonts), Pointer::Coarse, &fonts));
+    tree.update(
+        a,
+        Props {
+            key: Some("a".into()),
+            text: Some("ébc".into()),
+            ..Props::default()
+        },
+    );
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    tree.doc_select_drag(cell_center(&tree, a, 3, &fonts), &fonts);
+    assert_eq!(tree.doc_selected_text(), None);
+    assert!(!tree.doc_selecting());
+}
+
+#[test]
 fn shift_arrows_extend_the_selection_across_nodes() {
     let fonts = [font()];
     let mut tree = tree_of((400.0, 200.0), labels("ab", "cd"));
     let a = tree.find("a").unwrap();
-    tree.doc_select_down(point_at(&tree, a, 2, &fonts), &fonts);
+    tree.doc_select_down(point_at(&tree, a, 2, &fonts), Pointer::Precise, &fonts);
     assert!(tree.doc_extend(false, Granularity::Char), "cross into b");
     assert!(tree.doc_extend(false, Granularity::Char));
     assert_eq!(tree.doc_selected_text().as_deref(), Some("c"));
@@ -1158,7 +1644,7 @@ fn vertical_extension_crosses_into_the_next_node() {
     let mut tree = tree_of((400.0, 200.0), labels("one\ntwo", "three"));
     let a = tree.find("a").unwrap();
     let b = tree.find("b").unwrap();
-    tree.doc_select_down(point_at(&tree, a, 1, &fonts), &fonts);
+    tree.doc_select_down(point_at(&tree, a, 1, &fonts), Pointer::Precise, &fonts);
     assert!(
         tree.doc_extend_vertical(false, &fonts),
         "into a's second line"
@@ -1206,7 +1692,7 @@ fn programmatic_focus_keeps_the_doc_selection() {
     children.extend(labels("pick", "me"));
     let mut tree = tree_of((400.0, 200.0), children);
     let a = tree.find("a").unwrap();
-    tree.doc_select_down(point_at(&tree, a, 0, &fonts), &fonts);
+    tree.doc_select_down(point_at(&tree, a, 0, &fonts), Pointer::Precise, &fonts);
     tree.doc_select_drag(point_at(&tree, a, 4, &fonts), &fonts);
     assert_eq!(tree.doc_selected_text().as_deref(), Some("pick"));
     // An app refocusing its composer on stray keys must not eat the
@@ -1225,8 +1711,8 @@ fn drags_can_start_in_empty_space() {
     // The x of an outside press must not pick a column: below means
     // the end of the text, above means the beginning.
     let below = (rect.x + 2.0, rect.y + rect.h + 40.0);
-    assert!(!tree.doc_select_down(below, &fonts), "no text under point");
-    assert!(tree.doc_select_down_near(below, &fonts));
+    assert!(!tree.doc_select_down(below, Pointer::Precise, &fonts), "no text under point");
+    assert!(tree.doc_select_down_near(below, Pointer::Precise, &fonts));
     assert_eq!(
         tree.doc_selected_text(),
         None,
@@ -1237,7 +1723,7 @@ fn drags_can_start_in_empty_space() {
 
     let a_rect = tree.rect(a).unwrap();
     let above = (a_rect.x + a_rect.w - 2.0, a_rect.y - 20.0);
-    assert!(tree.doc_select_down_near(above, &fonts));
+    assert!(tree.doc_select_down_near(above, Pointer::Precise, &fonts));
     tree.doc_select_drag(point_at(&tree, a, 2, &fonts), &fonts);
     assert_eq!(tree.doc_selected_text().as_deref(), Some("fi"));
 }
@@ -1247,15 +1733,15 @@ fn an_outside_click_dismisses_the_selection_and_repaints() {
     let fonts = [font()];
     let mut tree = tree_of((400.0, 200.0), labels("first", "second"));
     let a = tree.find("a").unwrap();
-    tree.doc_select_down(point_at(&tree, a, 0, &fonts), &fonts);
+    tree.doc_select_down(point_at(&tree, a, 0, &fonts), Pointer::Precise, &fonts);
     tree.doc_select_drag(point_at(&tree, a, 5, &fonts), &fonts);
     tree.doc_select_up();
     assert_eq!(tree.doc_selected_text().as_deref(), Some("first"));
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
-    tree.clear_paint_flag();
+    tree.take_repaint();
 
     let rect = tree.rect(a).unwrap();
-    assert!(tree.doc_select_down_near((rect.x, rect.y + 150.0), &fonts));
+    assert!(tree.doc_select_down_near((rect.x, rect.y + 150.0), Pointer::Precise, &fonts));
     assert_eq!(tree.doc_selected_text(), None);
     assert!(tree.dirty(), "the stale highlight must repaint away");
 }
@@ -1296,7 +1782,7 @@ fn selection_stays_inside_the_scroll_container_it_started_in() {
     );
     let right_a = tree.find("right-a").unwrap();
     let left_a = tree.find("left-a").unwrap();
-    tree.doc_select_down(point_at(&tree, right_a, 2, &fonts), &fonts);
+    tree.doc_select_down(point_at(&tree, right_a, 2, &fonts), Pointer::Precise, &fonts);
     // drag to a point over the LEFT column; the selection must not follow
     let left_rect = tree.rect(left_a).unwrap();
     tree.doc_select_drag((left_rect.x + 2.0, left_rect.y + left_rect.h + 30.0), &fonts);
@@ -1312,8 +1798,8 @@ fn selection_stays_inside_the_scroll_container_it_started_in() {
     tree.doc_collapse();
     let left_rect = tree.rect(left_a).unwrap();
     let empty = (left_rect.x + left_rect.w + 20.0, left_rect.y + 2.0);
-    if !tree.doc_select_down(empty, &fonts) {
-        tree.doc_select_down_near(empty, &fonts);
+    if !tree.doc_select_down(empty, Pointer::Precise, &fonts) {
+        tree.doc_select_down_near(empty, Pointer::Precise, &fonts);
     }
     tree.doc_select_drag((left_rect.x, left_rect.y + 60.0), &fonts);
     let selected = tree.doc_selected_text().unwrap_or_default();
@@ -1341,7 +1827,7 @@ fn unified_selection_on_one_line_is_a_single_tight_band() {
     );
     let a = tree.find("a").unwrap();
     let b = tree.find("b").unwrap();
-    tree.doc_select_down(point_at(&tree, a, 1, &fonts), &fonts);
+    tree.doc_select_down(point_at(&tree, a, 1, &fonts), Pointer::Precise, &fonts);
     tree.doc_select_drag(point_at(&tree, b, 1, &fonts), &fonts);
     let blocks = tree.doc_selection_blocks(&fonts);
     let (_, bands, _) = blocks.first().cloned().unwrap();
@@ -1381,7 +1867,7 @@ fn blocks_render_even_when_the_selection_starts_outside() {
     let mut tree = tree_of((400.0, 200.0), children);
     let head = tree.find("head").unwrap();
     let b = tree.find("b").unwrap();
-    tree.doc_select_down(point_at(&tree, head, 1, &fonts), &fonts);
+    tree.doc_select_down(point_at(&tree, head, 1, &fonts), Pointer::Precise, &fonts);
     tree.doc_select_drag(point_at(&tree, b, 3, &fonts), &fonts);
 
     let blocks = tree.doc_selection_blocks(&fonts);
@@ -1755,7 +2241,7 @@ fn rows(count: u8, overflow_from: Option<u8>) -> Vec<Desc> {
 fn scroll_on_screen(tree: &mut Tree, position: f32) {
     let id = tree.find("scroller").unwrap();
     tree.scroll_state_mut(id, Axis::Y).unwrap().position = position;
-    tree.mark_place();
+    tree.invalidate(id, Invalidation::Place);
     assert!(tree.dirty());
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
 }
@@ -1808,7 +2294,7 @@ fn scroll_list(tree: &mut Tree, position: f32) {
     let state = tree.scroll_state_mut(id, Axis::Y).unwrap();
     state.position = position;
     state.set_target(position);
-    tree.mark_place();
+    tree.invalidate(id, Invalidation::Place);
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
 }
 
@@ -1862,6 +2348,53 @@ fn a_list_anchored_to_its_end_lays_out_its_whole_last_screen_at_once() {
             assert_eq!(rect.h, height(i), "row{i} is on screen");
         }
     }
+}
+
+#[test]
+fn a_list_keeps_its_place_when_many_rows_are_added_between_the_screen_and_the_last_row() {
+    let rows = |added: usize| {
+        let mut list = list_of(10 + added, |_| 40.0, Style::default());
+        let last = list[0].children.remove(9);
+        list[0].children.push(last);
+        list
+    };
+    let mut tree = tree_of((40.0, 100.0), rows(0));
+    let list = tree.find("list").unwrap();
+    scroll_list(&mut tree, 200.0);
+    tree.reconcile(Desc { children: rows(40), ..Desc::default() });
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert_eq!(tree.scroll_state(list, Axis::Y).unwrap().position, 200.0);
+    assert_eq!(tree.rect(tree.find("row5").unwrap()).unwrap().y, 0.0);
+}
+
+#[test]
+fn a_list_at_its_top_shows_a_row_added_before_its_first_row() {
+    let rows = |from: usize| {
+        let mut list = list_of(11, |_| 40.0, Style::default());
+        list[0].children.drain(..from);
+        list
+    };
+    let mut tree = tree_of((40.0, 100.0), rows(1));
+    let list = tree.find("list").unwrap();
+    tree.reconcile(Desc { children: rows(0), ..Desc::default() });
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert_eq!(tree.scroll_state(list, Axis::Y).unwrap().position, 0.0);
+    assert_eq!(tree.rect(tree.find("row0").unwrap()).unwrap().y, 0.0);
+}
+
+#[test]
+fn a_padded_list_at_its_top_stays_there_when_its_first_row_is_replaced() {
+    let rows = |first: &str| {
+        let mut list = list_of(10, |_| 40.0, Style { padding: Edges { top: 12.0, left: 0.0, right: 0.0, bottom: 0.0 }, ..Style::default() });
+        list[0].children[0].key = Some(first.into());
+        list
+    };
+    let mut tree = tree_of((40.0, 100.0), rows("before"));
+    let list = tree.find("list").unwrap();
+    tree.reconcile(Desc { children: rows("after"), ..Desc::default() });
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert_eq!(tree.scroll_state(list, Axis::Y).unwrap().position, 0.0);
+    assert_eq!(tree.rect(tree.find("after").unwrap()).unwrap().y, 12.0);
 }
 
 #[test]
@@ -1944,6 +2477,23 @@ fn rows_added_above_while_following_the_end_line_up_once_caught_up() {
 }
 
 #[test]
+fn a_list_at_the_top_stays_at_the_top_when_its_first_rows_are_removed() {
+    let rows = |from: usize| {
+        let mut list = list_of(20, |_| 20.0, Style::default());
+        list[0].children.drain(..from);
+        list
+    };
+    let mut tree = tree_of((40.0, 100.0), rows(0));
+    let list = tree.find("list").unwrap();
+    for from in [1, 3] {
+        tree.reconcile(Desc { children: rows(from), ..Desc::default() });
+        tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+        assert_eq!(tree.scroll_state(list, Axis::Y).unwrap().position, 0.0, "after removing the first {from} rows");
+        assert_eq!(tree.rect(tree.find(&format!("row{from}")).unwrap()).unwrap().y, 0.0, "row{from} moves up to the top");
+    }
+}
+
+#[test]
 fn hits_and_selection_find_rows_of_a_list() {
     let mut tree = tree_of((40.0, 100.0), list_of(300, |_| 20.0, Style::default()));
     scroll_list(&mut tree, 4000.0);
@@ -2021,6 +2571,63 @@ fn a_modal_makes_everything_outside_it_inert() {
     assert_eq!(tree.hit_target(10.0, 10.0), Some(HitTarget::Click(backdrop)), "a click outside lands on the modal");
     assert_eq!(tree.hit_target(110.0, 10.0), Some(HitTarget::Input(field)));
     assert!(tree.scroll_area_at(10.0, 10.0).is_none());
+}
+
+#[test]
+fn the_modal_painted_on_top_takes_the_pointer_even_when_it_comes_first_in_the_tree() {
+    let mut tree = Tree::new((200.0, 100.0));
+    let dialog = |z_index| Props {
+        style: Style { position: Position::Absolute, z_index, width: Dimension::Px(200.0), height: Dimension::Px(50.0), ..Style::default() },
+        modal: true,
+        clickable: true,
+        ..Props::default()
+    };
+    let front = tree.create(dialog(2));
+    let back = tree.create(dialog(1));
+    tree.append(tree.root(), front);
+    tree.append(tree.root(), back);
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert_eq!(tree.modal_root(), Some(front));
+    assert!(tree.inert(back));
+    assert_eq!(tree.hit_path(10.0, 10.0), vec![front]);
+}
+
+#[test]
+fn scrolling_a_modal_out_of_view_does_not_change_which_modal_is_active() {
+    let mut tree = Tree::new((200.0, 100.0));
+    let panel = tree.create(Props {
+        style: Style { position: Position::Absolute, z_index: 2, overflow: Overflow::Scroll, flex_direction: FlexDirection::Column, width: Dimension::Px(200.0), height: Dimension::Px(40.0), ..Style::default() },
+        ..Props::default()
+    });
+    let spacer = tree.create(Props { style: Style { height: Dimension::Px(100.0), flex_shrink: 0.0, ..Style::default() }, ..Props::default() });
+    let clipped = tree.create(Props {
+        style: Style { height: Dimension::Px(20.0), width: Dimension::Px(200.0), flex_shrink: 0.0, ..Style::default() },
+        modal: true,
+        ..Props::default()
+    });
+    let visible = tree.create(Props {
+        style: Style { position: Position::Absolute, z_index: 1, width: Dimension::Px(200.0), height: Dimension::Px(50.0), ..Style::default() },
+        modal: true,
+        ..Props::default()
+    });
+    tree.append(tree.root(), panel);
+    tree.append(panel, spacer);
+    tree.append(panel, clipped);
+    tree.append(tree.root(), visible);
+    let mut fonts = crate::fonts::FontRegistry::bundled();
+    tree.flush_layout(&mut fonts, 16.0);
+    assert!(tree.node(clipped).offscreen);
+    assert_eq!(tree.modal_root(), Some(clipped));
+    tree.scroll_state_mut(panel, Axis::Y).unwrap().position = 100.0;
+    tree.invalidate(panel, Invalidation::Place);
+    tree.flush_layout(&mut fonts, 16.0);
+    assert!(!tree.node(clipped).offscreen);
+    assert_eq!(tree.modal_root(), Some(clipped));
+    tree.scroll_state_mut(panel, Axis::Y).unwrap().position = 0.0;
+    tree.invalidate(panel, Invalidation::Place);
+    tree.flush_layout(&mut fonts, 16.0);
+    assert!(tree.node(clipped).offscreen);
+    assert_eq!(tree.modal_root(), Some(clipped));
 }
 
 #[test]
@@ -2143,6 +2750,37 @@ fn laying_out_images_reads_their_headers_and_decodes_none() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     let drained = crate::image_cache::drain_completed();
     assert!(!drained.landed && !drained.redraw, "layout decoded nothing");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_image_with_max_sizes_keeps_its_shape_and_is_never_drawn_larger_than_it_is() {
+    let dir = std::env::temp_dir().join(format!("pixel-tree-contained-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut tree = Tree::new((400.0, 400.0));
+    let row = tree.create(Props {
+        style: Style { flex_direction: crate::style::FlexDirection::Row, align_items: Some(Align::Start), ..Style::default() },
+        ..Props::default()
+    });
+    tree.append(tree.root(), row);
+    let mut shown = |name: &str, size: (u32, u32)| {
+        let path = dir.join(format!("{name}.png"));
+        image::RgbaImage::from_pixel(size.0, size.1, image::Rgba([0, 0, 200, 255])).save(&path).unwrap();
+        let image = tree.create(Props {
+            style: Style { max_width: Dimension::Px(300.0), max_height: Dimension::Px(100.0), flex_shrink: 0.0, ..Style::default() },
+            image: Some(ImageProps { src: path.to_string_lossy().to_string(), equal_to: Vec::new(), glyph: None }),
+            ..Props::default()
+        });
+        tree.append(row, image);
+        tree.mark_layout();
+        tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+        let rect = tree.rect(image).unwrap();
+        tree.remove(image);
+        (rect.w, rect.h)
+    };
+    assert_eq!(shown("screenshot", (1800, 1200)), (150.0, 100.0));
+    assert_eq!(shown("banner", (1200, 100)), (300.0, 25.0));
+    assert_eq!(shown("icon", (40, 20)), (40.0, 20.0));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2405,8 +3043,8 @@ fn sideways(lines: Vec<Desc>) -> Vec<Desc> {
     }]
 }
 
-fn settle_place(tree: &mut Tree) {
-    tree.mark_place();
+fn settle_place(tree: &mut Tree, id: NodeId) {
+    tree.invalidate(id, Invalidation::Place);
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
 }
 
@@ -2441,7 +3079,7 @@ fn scrolling_sideways_moves_children_clips_them_and_hit_tests_where_they_are_dra
     let code = tree.find("code").unwrap();
     let long_id = tree.find("long").unwrap();
     tree.scroll_state_mut(code, Axis::X).unwrap().position = 40.0;
-    settle_place(&mut tree);
+    settle_place(&mut tree, code);
     let row = tree.rect(long_id).unwrap();
     assert_eq!(row.x, -40.0);
     let visible = tree.visible_rect(long_id).unwrap();
@@ -2454,6 +3092,17 @@ fn scrolling_sideways_moves_children_clips_them_and_hit_tests_where_they_are_dra
 }
 
 #[test]
+fn context_menu_hits_the_whole_character_but_not_the_space_after_the_line() {
+    let tree = tree_of((300.0, 200.0), sideways(vec![line("a", "xx")]));
+    let id = tree.find("a").unwrap();
+    let rect = tree.rect(id).unwrap();
+    assert_eq!(tree.character_at_point(id, (rect.x + 1.0, rect.y + rect.h + 1.0), &[font()]), None);
+    let hit = |x| tree.character_at_point(id, (rect.x + x, rect.y + 1.0), &[font()]);
+    assert_eq!(hit(15.0), Some(1));
+    assert_eq!(hit(99.0), None);
+}
+
+#[test]
 fn sideways_scroll_clamps_when_content_narrows() {
     let long = "x".repeat(60);
     let mut tree = tree_of((300.0, 200.0), sideways(vec![line("long", &long)]));
@@ -2462,7 +3111,7 @@ fn sideways_scroll_clamps_when_content_narrows() {
     let state = tree.scroll_state_mut(code, Axis::X).unwrap();
     state.position = max;
     state.set_target(max);
-    settle_place(&mut tree);
+    settle_place(&mut tree, code);
     tree.reconcile(Desc { children: sideways(vec![line("long", &"x".repeat(20))]), ..Desc::default() });
     tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
     let max = tree.scroll_max(code, Axis::X);
@@ -2537,4 +3186,329 @@ fn a_fixed_gutter_beside_a_sideways_scroller_keeps_rows_lined_up() {
     assert_eq!((rect("long").y, rect("short").y), (rect("n1").y, rect("n2").y));
     assert_eq!(rect("short").w, rect("long").w);
     assert_eq!(tree.scroll_max(tree.find("code").unwrap(), Axis::X), rect("long").w - code.w);
+}
+
+fn framed(ratio: f32, child: Style) -> Vec<Desc> {
+    vec![Desc {
+        style: Style {
+            width: Dimension::Px(300.0),
+            height: Dimension::Px(300.0),
+            justify_content: Some(crate::style::Justify::Center),
+            align_items: Some(Align::Center),
+            ..Style::default()
+        },
+        children: vec![Desc {
+            style: Style { aspect_ratio: Some(ratio), ..child },
+            key: Some("media".into()),
+            ..Desc::default()
+        }],
+        ..Desc::default()
+    }]
+}
+
+fn contained() -> Style {
+    Style { height: Dimension::Percent(1.0), max_width: Dimension::Percent(1.0), ..Style::default() }
+}
+
+#[test]
+fn aspect_ratio_sets_the_height_from_the_width() {
+    let tree = tree_of((400.0, 400.0), framed(2.0, Style { width: Dimension::Px(200.0), ..Style::default() }));
+    let rect = tree.rect(tree.find("media").unwrap()).unwrap();
+    assert_eq!((rect.w, rect.h), (200.0, 100.0));
+}
+
+#[test]
+fn aspect_ratio_with_max_sizes_fits_wide_and_tall_media_inside_its_frame() {
+    let wide = tree_of((400.0, 400.0), framed(2.0, contained()));
+    let rect = wide.rect(wide.find("media").unwrap()).unwrap();
+    assert_eq!((rect.x, rect.y, rect.w, rect.h), (0.0, 75.0, 300.0, 150.0));
+    let tall = tree_of((400.0, 400.0), framed(0.5, contained()));
+    let rect = tall.rect(tall.find("media").unwrap()).unwrap();
+    assert_eq!((rect.x, rect.y, rect.w, rect.h), (75.0, 0.0, 150.0, 300.0));
+}
+
+
+#[test]
+fn an_image_with_frames_draws_its_still_until_the_first_frame_arrives() {
+    const FRAMES: u32 = 987_001;
+    let mut tree = Tree::new((300.0, 200.0));
+    let image = tree.create(Props {
+        style: Style { width: Dimension::Px(40.0), height: Dimension::Px(40.0), ..Style::default() },
+        image: Some(ImageProps { src: "/nonexistent/clip.gif".into(), equal_to: Vec::new(), glyph: None }),
+        surface: Some(FRAMES),
+        ..Props::default()
+    });
+    tree.append(tree.root(), image);
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+
+    fn drawn(item: &crate::scene::Item, out: &mut Vec<&'static str>) {
+        for op in item.ops.iter().chain(&item.inner).chain(&item.after) {
+            match op {
+                crate::scene::Op::Image(_) => out.push("still"),
+                crate::scene::Op::Surface(_) => out.push("frames"),
+                _ => {}
+            }
+        }
+        for child in &item.children {
+            drawn(child, out);
+        }
+    }
+    let fonts = [font()];
+    let record = |tree: &Tree| {
+        let mut out = Vec::new();
+        drawn(&crate::record::record_scene(tree, &fonts).root, &mut out);
+        out
+    };
+    assert_eq!(record(&tree), ["frames", "still"]);
+    crate::surfaces::write(FRAMES, 1, 1, None, &[0, 0, 0, 255], 4);
+    assert_eq!(record(&tree), ["frames"]);
+    crate::surfaces::remove(FRAMES);
+    assert_eq!(record(&tree), ["frames", "still"]);
+}
+
+#[test]
+fn a_column_sized_to_its_content_is_as_tall_as_its_rows_at_the_width_it_gets() {
+    let cell = |text: &str, grow: f32| Desc {
+        style: Style { flex_grow: grow, flex_basis: Dimension::Px(0.0), padding: Edges::all(4.0), ..Style::default() },
+        children: vec![Desc { text: Some(text.into()), ..Desc::default() }],
+        ..Desc::default()
+    };
+    let row = |key: &str, a: &str, b: &str| Desc { key: Some(key.into()), children: vec![cell(a, 8.0), cell(b, 30.0)], ..Desc::default() };
+    let table = Desc {
+        key: Some("table".into()),
+        style: Style { flex_direction: FlexDirection::Column, ..Style::default() },
+        children: vec![
+            row("header", "case", "what gets measured"),
+            row("tools", "tools", "random scrolling up and down the whole transcript of the chat"),
+            row("last", "stream", "a new 400-call turn streams in while it scrolls past the end"),
+        ],
+        ..Desc::default()
+    };
+    let item = Desc {
+        children: vec![
+            Desc { style: Style { min_width: Dimension::Px(20.0), flex_shrink: 0.0, ..Style::default() }, ..Desc::default() },
+            Desc { style: Style { flex_direction: FlexDirection::Column, ..Style::default() }, children: vec![table], ..Desc::default() },
+        ],
+        ..Desc::default()
+    };
+    let tree = tree_of((700.0, 1000.0), vec![Desc { style: Style { flex_direction: FlexDirection::Column, ..Style::default() }, children: vec![item], ..Desc::default() }]);
+    let rect = |key: &str| tree.rect(tree.find(key).unwrap()).unwrap();
+    let (table, header, last) = (rect("table"), rect("header"), rect("last"));
+    assert!(table.w < 680.0, "the table is as wide as its widest row, {table:?}");
+    assert!(header.h < 30.0, "the header fits on one line at the table's width, {header:?}");
+    assert_eq!(table.y + table.h, last.y + last.h, "the table ends at its last row");
+}
+
+#[test]
+fn a_list_following_its_end_smoothly_glides_to_each_new_end() {
+    let style = Style { scroll_anchor: ScrollAnchor::End, scroll_follow: ScrollFollow::Smooth(0.08), ..Style::default() };
+    let rows = |count: usize| list_of(count, |_| 20.0, style.clone());
+    let mut tree = tree_of((40.0, 100.0), rows(20));
+    let list = tree.find("list").unwrap();
+    assert_eq!(tree.scroll_state(list, Axis::Y).unwrap().position, 300.0, "a far end is reached at once");
+    tree.reconcile(Desc { children: rows(22), ..Desc::default() });
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    let state = *tree.scroll_state(list, Axis::Y).unwrap();
+    assert_eq!((state.position, state.target), (300.0, 340.0), "growth moves only the target");
+    tree.reconcile(Desc { children: rows(23), ..Desc::default() });
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    let state = tree.scroll_state_mut(list, Axis::Y).unwrap();
+    assert_eq!(state.target, 360.0, "a glide in progress keeps following");
+    let profile = crate::scroll::profiles::Smooth { tau: 0.08, brake: 0.025 };
+    let steps = crate::scroll::settle(state, &profile, 360.0);
+    assert!(steps > 3, "glided over {steps} frames");
+    assert_eq!(state.position, 360.0);
+}
+
+#[test]
+fn a_list_following_its_end_smoothly_stops_once_scrolled_away() {
+    let style = Style { scroll_anchor: ScrollAnchor::End, scroll_follow: ScrollFollow::Smooth(0.08), ..Style::default() };
+    let rows = |count: usize| list_of(count, |_| 20.0, style.clone());
+    let mut tree = tree_of((40.0, 100.0), rows(20));
+    let list = tree.find("list").unwrap();
+    scroll_list(&mut tree, 100.0);
+    tree.reconcile(Desc { children: rows(25), ..Desc::default() });
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    let state = tree.scroll_state(list, Axis::Y).unwrap();
+    assert_eq!((state.position, state.target), (100.0, 100.0));
+}
+
+#[test]
+fn a_hidden_box_anchored_to_its_end_follows_growth_without_taking_the_wheel() {
+    let rows = |count: usize| {
+        vec![Desc {
+            style: Style {
+                width: Dimension::Px(40.0),
+                height: Dimension::Px(100.0),
+                overflow: Overflow::Hidden,
+                scroll_anchor: ScrollAnchor::End,
+                scroll_follow: ScrollFollow::Smooth(0.06),
+                flex_direction: crate::style::FlexDirection::Column,
+                ..Style::default()
+            },
+            key: Some("clip".into()),
+            children: (0..count)
+                .map(|i| Desc { style: Style { height: Dimension::Px(20.0), flex_shrink: 0.0, ..Style::default() }, key: Some(format!("row{i}")), ..Desc::default() })
+                .collect(),
+            ..Desc::default()
+        }]
+    };
+    let mut tree = tree_of((40.0, 100.0), rows(12));
+    let clip = tree.find("clip").unwrap();
+    assert_eq!(tree.scroll_state(clip, Axis::Y).unwrap().position, 140.0, "starts at the end");
+    tree.reconcile(Desc { children: rows(13), ..Desc::default() });
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    let state = *tree.scroll_state(clip, Axis::Y).unwrap();
+    assert_eq!((state.position, state.target), (140.0, 160.0), "glides to the new end");
+    assert_eq!(tree.scroller_at(20.0, 50.0, Axis::Y), None, "the wheel passes it by");
+    assert!(tree.scrollbar_rects(clip, Axis::Y).is_none(), "no scrollbar");
+}
+
+#[test]
+fn a_hidden_box_following_its_end_with_nothing_to_scroll_is_not_a_scroll_parent() {
+    let tree = tree_of(
+        (40.0, 100.0),
+        vec![Desc {
+            style: Style { width: Dimension::Px(40.0), height: Dimension::Px(100.0), overflow: Overflow::Scroll, flex_direction: crate::style::FlexDirection::Column, ..Style::default() },
+            key: Some("panel".into()),
+            children: vec![Desc {
+                style: Style { height: Dimension::Px(200.0), flex_shrink: 0.0, overflow: Overflow::Hidden, scroll_anchor: ScrollAnchor::End, flex_direction: crate::style::FlexDirection::Column, ..Style::default() },
+                key: Some("clip".into()),
+                children: vec![Desc { style: Style { height: Dimension::Px(150.0), flex_shrink: 0.0, ..Style::default() }, key: Some("inner".into()), ..Desc::default() }],
+                ..Desc::default()
+            }],
+            ..Desc::default()
+        }],
+    );
+    assert_eq!(tree.scroll_parent(tree.find("inner").unwrap(), Axis::Y), tree.find("panel"));
+}
+
+fn image_node(tree: &mut Tree, path: &std::path::Path) -> NodeId {
+    let image = tree.create(Props {
+        image: Some(ImageProps { src: path.to_string_lossy().to_string(), equal_to: Vec::new(), glyph: None }),
+        style: Style { width: Dimension::Px(10.0), height: Dimension::Px(10.0), flex_shrink: 0.0, ..Style::default() },
+        ..Props::default()
+    });
+    tree.append(tree.root(), image);
+    image
+}
+
+#[test]
+fn an_image_on_screen_whose_file_changes_is_laid_out_and_repainted_on_the_next_frame() {
+    let dir = std::env::temp_dir().join(format!("pixel-tree-rewritten-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shot.png");
+    image::RgbaImage::from_pixel(30, 60, image::Rgba([200, 0, 0, 255])).save(&path).unwrap();
+    let mut tree = Tree::new((300.0, 200.0));
+    let image = tree.create(Props {
+        image: Some(ImageProps { src: path.to_string_lossy().to_string(), equal_to: Vec::new(), glyph: None }),
+        style: Style { flex_shrink: 0.0, ..Style::default() },
+        ..Props::default()
+    });
+    let sibling = tree.create(Props::default());
+    tree.append(tree.root(), image);
+    tree.append(tree.root(), sibling);
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert_eq!(tree.rect(image).map(|r| r.h / r.w), Some(2.0));
+    tree.take_repaint();
+    assert!(!tree.refresh_changed_images(), "an unchanged file is left alone");
+
+    image::RgbaImage::from_pixel(60, 30, image::Rgba([0, 0, 200, 255])).save(&path).unwrap();
+    assert!(!tree.refresh_changed_images(), "nothing is checked until a frame starts a sweep");
+    tree.start_image_sweep();
+    assert!(tree.refresh_changed_images());
+    assert!(tree.take_repaint().nodes.contains(&image));
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert_eq!(tree.rect(image).map(|r| r.h / r.w), Some(0.5));
+    tree.start_image_sweep();
+    assert!(!tree.refresh_changed_images(), "the new file is only picked up once");
+
+    tree.remove(image);
+    image::RgbaImage::from_pixel(30, 30, image::Rgba([0, 200, 0, 255])).save(&path).unwrap();
+    tree.start_image_sweep();
+    assert!(!tree.refresh_changed_images(), "removed images are not checked");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_frame_checks_a_bounded_number_of_images_on_screen_and_takes_turns() {
+    let dir = std::env::temp_dir().join(format!("pixel-tree-turns-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<_> = (0..40).map(|i| dir.join(format!("shot-{i}.png"))).collect();
+    let mut tree = Tree::new((300.0, 200.0));
+    tree.update(tree.root(), Props { style: Style { flex_direction: crate::style::FlexDirection::Row, flex_wrap: true, ..Style::default() }, ..Props::default() });
+    for path in &paths {
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 0, 0, 255])).save(path).unwrap();
+        image_node(&mut tree, path);
+    }
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert!(!tree.refresh_changed_images());
+    tree.take_repaint();
+    for path in &paths {
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 200, 255])).save(path).unwrap();
+    }
+    tree.start_image_sweep();
+    let mut checks = 0;
+    let mut picked_up = HashSet::new();
+    while tree.checking_images() {
+        checks += 1;
+        assert!(checks <= 3, "the sweep finishes within three checks");
+        assert!(tree.refresh_changed_images());
+        let repainted = tree.take_repaint().nodes;
+        assert!(repainted.len() <= 16, "{} images checked at once", repainted.len());
+        picked_up.extend(repainted);
+    }
+    assert_eq!(picked_up.len(), paths.len(), "one sweep covers every image on screen");
+    assert!(!tree.refresh_changed_images(), "a finished sweep checks nothing more");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_newly_mounted_image_of_a_rewritten_file_is_checked_before_it_is_drawn() {
+    let dir = std::env::temp_dir().join(format!("pixel-tree-remounted-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shot.png");
+    image::RgbaImage::from_pixel(30, 60, image::Rgba([200, 0, 0, 255])).save(&path).unwrap();
+    let mut tree = Tree::new((300.0, 200.0));
+    let first = image_node(&mut tree, &path);
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert!(!tree.refresh_changed_images());
+    tree.update(first, Props { style: Style { flex_shrink: 0.0, ..Style::default() }, ..Props::default() });
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    tree.take_repaint();
+
+    image::RgbaImage::from_pixel(60, 30, image::Rgba([0, 0, 200, 255])).save(&path).unwrap();
+    let second = image_node(&mut tree, &path);
+    assert!(tree.refresh_changed_images());
+    assert!(tree.take_repaint().nodes.contains(&second));
+    assert_eq!(crate::image_cache::image_size(&path.to_string_lossy(), &[]), Some((60, 30)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_image_coming_back_into_view_is_checked_before_it_is_drawn() {
+    let dir = std::env::temp_dir().join(format!("pixel-tree-into-view-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shot.png");
+    image::RgbaImage::from_pixel(30, 60, image::Rgba([200, 0, 0, 255])).save(&path).unwrap();
+    let mut tree = Tree::new((300.0, 200.0));
+    let image = image_node(&mut tree, &path);
+    let at = |top: f32| Props {
+        image: Some(ImageProps { src: path.to_string_lossy().to_string(), equal_to: Vec::new(), glyph: None }),
+        style: Style { width: Dimension::Px(10.0), height: Dimension::Px(10.0), flex_shrink: 0.0, margin: Edges { top, ..Edges::default() }, ..Style::default() },
+        ..Props::default()
+    };
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert!(!tree.refresh_changed_images());
+    tree.update(image, at(1000.0));
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert!(tree.node(image).visible.is_empty(), "moved off screen");
+
+    image::RgbaImage::from_pixel(60, 30, image::Rgba([0, 0, 200, 255])).save(&path).unwrap();
+    tree.start_image_sweep();
+    assert!(!tree.refresh_changed_images(), "images off screen are not checked");
+    tree.update(image, at(0.0));
+    tree.flush_layout(&mut crate::fonts::FontRegistry::bundled(), 16.0);
+    assert!(tree.refresh_changed_images(), "checked as soon as it is placed back on screen");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

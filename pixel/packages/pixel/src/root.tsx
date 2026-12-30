@@ -9,31 +9,23 @@ import type { ReactNode } from "react";
 import { app, screen } from "electron";
 
 import { debug } from "./debug";
-import { Shell } from "./host/shell";
-import { OwnerServer } from "./host/server";
-import { PaneShell } from "./host/strip";
-import {
-  InstanceRecord,
-  PROTOCOL,
-  clearHandoff,
-  findOwner,
-  instanceKey,
-  instancesDir,
-  markHandoff,
-} from "./instances";
-import type { Instance } from "./instances";
-import { RELAUNCH_FD_ENV } from "./relaunch";
+import { takeLaunchEnv } from "./launch";
 import type { RelaunchRequest } from "./relaunch";
+import { RESUME_LAUNCHER_ENV, RESUME_TOKEN_ENV, createResumeReporter, parseResumeLauncher } from "./resume";
+import type { ResumeLauncher, ResumeResult } from "./resume";
 import { createRoot as createEngineRoot } from "./react";
 import type { EngineKeyEvent, PixelRoot, RootOptions as EngineRootOptions } from "./react";
 import { RootContext, ViewRegistry } from "./registry";
 import type { ViewEntry } from "./registry";
 import { WebView } from "./webview";
 import type { WebViewHandle, WebViewProps } from "./webview";
-import { CellZoomFollower, hostDisplayScale } from "./scale";
+import { zoomHosts } from "./web/zoom";
+import { PageScaler, electronDisplays, hostDisplayScale } from "./scale";
 import { detect } from "./terminal";
+import { terminalWindowBounds } from "./terminal-window";
 import { streamFromEnv, terminalFromEnv } from "./terminal/stream";
 import { initOffscreenMode } from "./web/offscreen";
+import { SCREEN_SOCKET_ENV, serveScreen } from "./screen";
 import {
   broadcastTheme,
   flushSessions,
@@ -52,9 +44,11 @@ export interface RootOptions
     | "layoutIds"
     | "host"
     | "onHostClosed"
-    | "onHandoff"
   > {
   name?: string;
+  /** The scale the pages this root shows were created with, when they were made before the root. */
+  pageScale?: number;
+  launcher?: ResumeLauncher;
   onKey?: (event: EngineKeyEvent) => boolean | void;
   onQuit?: (view: WebViewHandle | null) => void;
   onTextField?: (focused: boolean) => void;
@@ -63,14 +57,19 @@ export interface RootOptions
 
 export type LoadOptions = Omit<WebViewProps, "src" | "style" | "hidden" | "autoFocus">;
 
-export interface Root extends Omit<PixelRoot, "render" | "flushSync" | "stop" | "retarget"> {
+export interface Root extends Omit<PixelRoot, "render" | "flushSync" | "stop"> {
   readonly displayScale: number;
+  /** How much pages are zoomed to look right on a display whose scale isn't displayScale. */
+  readonly pageZoom: number;
   readonly hosted: boolean;
+  readonly tty: string | undefined;
   render(element: ReactNode): void;
   loadURL(url: string, options?: LoadOptions): WebViewHandle;
   loadFile(file: string, options?: LoadOptions): WebViewHandle;
-  stop(code?: number): void;
+  stop(code?: number, options?: { terminalClosed?: boolean }): void;
   relaunch: ((request: RelaunchRequest) => void) | null;
+  readonly resumeSupported: boolean;
+  setResume(args: string[] | null): ResumeResult;
 }
 
 function ownTty(): string | undefined {
@@ -82,31 +81,22 @@ function ownTty(): string | undefined {
   }
 }
 
-const liveRoots = new Set<{ stop(code: number): void }>();
+const liveRoots = new Set<{ stop(code: number, options: { terminalClosed: boolean }): void }>();
 let signalsInstalled = false;
+
+function zoomPages(registry: ViewRegistry, ratio: number, pageZoom: number) {
+  registry.pageZoom = pageZoom;
+  zoomHosts(registry.hosts(), ratio);
+}
 
 function installSignals() {
   if (signalsInstalled) return;
   signalsInstalled = true;
   const stopAll = (code: number) => () => {
-    for (const root of [...liveRoots]) root.stop(code);
+    for (const root of [...liveRoots]) root.stop(code, { terminalClosed: true });
   };
   process.on("SIGTERM", stopAll(143));
   process.on("SIGHUP", stopAll(129));
-}
-
-const REJOIN_WAIT_MS = 5000;
-
-function waitForSocket(socket: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const deadline = Date.now() + REJOIN_WAIT_MS;
-    const check = () => {
-      if (fs.existsSync(socket)) return resolve();
-      if (Date.now() > deadline) return reject(new Error(`no owner appeared at ${socket}`));
-      setTimeout(check, 25);
-    };
-    check();
-  });
 }
 
 export function createRoot(options: RootOptions = {}): Root {
@@ -115,34 +105,40 @@ export function createRoot(options: RootOptions = {}): Root {
       "createRoot() needs electron to be ready. Run your entry with `pixel .`, which waits for app.whenReady() before loading it.",
     );
   }
-  const env = options.sessionEnv ?? process.env;
+  const launched = takeLaunchEnv();
+  const env = options.sessionEnv ?? { ...process.env, ...launched };
   const stream = options.stream ?? streamFromEnv(env);
   const terminal = stream ? null : detect(env);
   const tty = stream ? undefined : (options.tty ?? env.PIXEL_TTY ?? ownTty());
 
   const embed = stream ? null : (env.PIXEL_EMBED ?? null);
-  let owner: Instance | null = tty && !embed ? findOwner(tty) : null;
   const name = options.name ?? app.getName();
-  const cellZoom = new CellZoomFollower();
-  const shell = new Shell(() => name);
+  let scaler: PageScaler | null = null;
   let registry: ViewRegistry | null = null;
   let embedder: EmbedderHost | null = null;
-  let server: OwnerServer | null = null;
-  let record: InstanceRecord | null = null;
-  let handoff: { tty?: string; socket?: string } | null = null;
   let stopping = false;
-  const relaunchFd = process.env[RELAUNCH_FD_ENV] ? Number(process.env[RELAUNCH_FD_ENV]) : null;
+  let stopServingScreen: (() => void) | null = null;
+  const relaunchFd = launched.PIXEL_RELAUNCH_FD ? Number(launched.PIXEL_RELAUNCH_FD) : null;
+  const resumeToken = options.sessionEnv ? options.sessionEnv[RESUME_TOKEN_ENV] : launched[RESUME_TOKEN_ENV];
+  const launcher = options.launcher ?? (options.sessionEnv ? null : parseResumeLauncher(launched[RESUME_LAUNCHER_ENV]));
+  const ownsTerminal = tty != null && !embed && !stream;
+  const resume = createResumeReporter(ownsTerminal ? resumeToken : undefined, launcher, (body) => engineRoot.reportResume(body));
 
-  const shutdown = (code: number, then: () => void = () => finish(code)) => {
+  const terminalResized = () => engineRoot.nudgeResize();
+
+  const shutdown = (code: number, keepResume = false) => {
     if (stopping) return;
     stopping = true;
-    debug("shutdown", { code, hosted: owner != null });
+    if (!keepResume) resume.clear();
+    debug("shutdown", { code, hosted: embed != null });
     liveRoots.delete(root);
+    process.off("SIGWINCH", terminalResized);
+    stopServingScreen?.();
     if (embedder) uninstallEmbedderApi(embedder);
     if (registry) {
-      for (const host of [...registry.hosts()]) {
+      for (const view of [...registry.views]) {
         try {
-          host.stop();
+          view.release();
         } catch {}
       }
     }
@@ -150,75 +146,42 @@ export function createRoot(options: RootOptions = {}): Root {
     try {
       engineRoot.stop();
     } catch {}
-    record?.withdraw();
-    server?.stop();
-    then();
+    finish(code);
   };
 
   const finish = (code: number) => {
-    if (tty) clearHandoff(tty, env);
     if (options.onExit) options.onExit(code);
     else app.exit(code);
   };
 
-
-  const finishAfterSuccessor = (code: number) => {
-    if (!tty) return finish(code);
-    const deadline = Date.now() + 15000;
-    const check = () => {
-      if (findOwner(tty, env) || Date.now() > deadline) return finish(code);
-      setTimeout(check, 25);
-    };
-    check();
-  };
-
-  const socketPath = tty ? path.join(instancesDir(env), `${instanceKey(tty)}.sock`) : null;
-
   const engineRoot = createEngineRoot({
     ...options,
-    tty: owner || embed ? undefined : tty,
+    tty: embed ? undefined : tty,
     stream: stream ?? undefined,
     sessionEnv: options.sessionEnv ?? (stream ? terminalFromEnv(env) : undefined),
-    host: owner
-      ? {
-          socket: owner.socket,
-          pane: env.PIXEL_PANE ?? randomBytes(8).toString("hex"),
-          name,
-        }
-      : embed && tty
-        ? { socket: embed, pane: randomBytes(8).toString("hex"), name, tty }
-        : undefined,
-    wrapper: options.wrapper ?? (owner || embed ? undefined : terminal?.wrapper),
+    host: embed && tty ? { socket: embed, pane: randomBytes(8).toString("hex"), name, tty } : undefined,
+    wrapper: options.wrapper ?? (embed ? undefined : terminal?.wrapper),
     keyEventTypes: true,
 
     devtools: options.devtools ?? process.env.NODE_ENV !== "production",
     onKey: (event) => {
-      if (shell.handleKey(event)) return;
-      if (!shell.guestActive() && options.onKey?.(event) === true) return;
+      if (options.onKey?.(event) === true) return;
       registry?.handleKey(event);
     },
-    onPaste: (text) => {
-      if (!shell.guestActive()) options.onPaste?.(text);
-      registry?.handlePaste(text);
+    onPaste: (event) => {
+      options.onPaste?.(event);
+      if (!event.defaultPrevented) registry?.handlePaste(event);
     },
-    onPasteImage: (image) => {
-      if (!shell.guestActive()) options.onPasteImage?.(image);
-      registry?.handlePasteImage(image);
-    },
+    onCopy: options.onCopy,
     onFocus: (focused) => {
       options.onFocus?.(focused);
       registry?.handleTerminalFocus(focused);
     },
     onVisible: (visible) => options.onVisible?.(visible),
     onResize: (size) => {
-      const ratio = cellZoom.ratio(engineRoot.info);
+      const ratio = scaler?.resized(engineRoot.info) ?? null;
       if (registry) {
-        if (ratio != null) {
-          for (const host of registry.hosts()) {
-            host.scaleZoom(ratio);
-            host.popup?.scaleZoom(ratio);
-          }
-        }
+        if (ratio != null) zoomPages(registry, ratio, scaler!.pageZoom);
         for (const listener of registry.resizeListeners) listener();
       }
       options.onResize?.(size);
@@ -235,17 +198,17 @@ export function createRoot(options: RootOptions = {}): Root {
     },
     onLayout: (snapshot) => registry?.layout.set(snapshot),
     layoutIds: () => registry?.watchedRects() ?? [],
-    onHandoff: (next) => {
-      handoff = next;
-    },
-    onHostClosed: () => (stream ? shutdown(0) : void ownerLeft()),
+    onHostClosed: () => shutdown(0),
     onEngineExit: (error) => {
       if (error) process.stderr.write(`pixel engine: ${error}\n`);
-      shutdown(error ? 1 : 0);
+      shutdown(error ? 1 : 0, error != null);
     },
   });
   initOffscreenMode(engineRoot.sharedTextures);
-  cellZoom.ratio(engineRoot.info);
+  const terminalScale = hostDisplayScale(terminal, env);
+  const displayScale = options.pageScale ?? terminalScale;
+  scaler = new PageScaler(electronDisplays, displayScale, terminalScale);
+  scaler.resized(engineRoot.info);
 
   const quit = (entry: ViewEntry | null) => {
     if (options.onQuit) options.onQuit((entry?.handle as WebViewHandle | null) ?? null);
@@ -254,12 +217,19 @@ export function createRoot(options: RootOptions = {}): Root {
 
   registry = new ViewRegistry(
     engineRoot,
-    hostDisplayScale(terminal, env),
+    displayScale,
     !engineRoot.info.kittyKeyboard,
     { quit: (entry: ViewEntry | null) => quit(entry) },
   );
   const views = registry;
   views.onTextField = (focused) => options.onTextField?.(focused);
+  views.pageZoom = scaler.pageZoom;
+  if (tty && !embed && !env.PIXEL_DISPLAY_SCALE && !terminal?.reportsCssPixels && new Set(electronDisplays.scaleFactors()).size > 1) {
+    void terminalWindowBounds().then((bounds) => {
+      const ratio = bounds && !stopping ? scaler!.located(bounds) : null;
+      if (ratio != null) zoomPages(views, ratio, scaler!.pageZoom);
+    });
+  }
 
   embedder = {
     hosts: () => views.hosts(),
@@ -268,88 +238,7 @@ export function createRoot(options: RootOptions = {}): Root {
   };
   installEmbedderApi(embedder);
 
-  const becomeOwner = () => {
-    if (!tty || !socketPath) return;
-    owner = null;
-    server = new OwnerServer(socketPath, () => ({
-      width: engineRoot.info.cellWidth,
-      height: engineRoot.info.cellHeight,
-    }));
-    server.onJoin = (guest) => {
-      const focused = views.focused;
-      shell.rememberFocus(() => {
-        if (focused && views.views.has(focused)) views.focus(focused);
-      });
-      guest.onClose = () => shell.remove(guest);
-      shell.add(guest);
-    };
-    record = new InstanceRecord(
-      {
-        tty,
-        pid: process.pid,
-        socket: socketPath,
-        protocol: PROTOCOL,
-        name,
-        title: currentTitle,
-        cwd: options.cwd ?? process.cwd(),
-        startedAt: Date.now(),
-      },
-      env,
-    );
-  };
-
-
-  const ownerLeft = async () => {
-    if (stopping) return;
-    const next = embed ? null : handoff;
-    handoff = null;
-    try {
-      if (next?.tty && socketPath) {
-        debug("adopting tty", { tty: next.tty });
-        await engineRoot.retarget({ tty: next.tty, wrapper: terminal?.wrapper });
-        becomeOwner();
-        engineRoot.nudgeResize();
-        return;
-      }
-      if (next?.socket) {
-        debug("rejoining", { socket: next.socket });
-        await waitForSocket(next.socket);
-        await engineRoot.retarget({
-          host: { socket: next.socket, pane: randomBytes(8).toString("hex"), name },
-        });
-        return;
-      }
-      shutdown(0);
-    } catch (error) {
-      process.stderr.write(`pixel: ${error instanceof Error ? error.message : String(error)}\n`);
-      shutdown(1);
-    }
-  };
-
-
-  shell.onCloseOwner = () => {
-    const successor = shell.successor();
-    if (!successor || !tty || !socketPath) {
-      quit(null);
-      return;
-    }
-    markHandoff(tty, env);
-    successor.send({ type: "adopt", tty });
-    for (const other of shell.others(successor)) other.send({ type: "rejoin", socket: socketPath });
-    shutdown(0, () => finishAfterSuccessor(0));
-  };
-
-  let currentTitle: string | null = null;
-  if (owner) {
-    debug("joined owner", { tty, owner: owner.name, pid: owner.pid });
-  } else {
-    becomeOwner();
-  }
-  if (tty && !embed) {
-    process.on("SIGWINCH", () => {
-      if (!stopping && !owner) engineRoot.nudgeResize();
-    });
-  }
+  if (tty && !embed) process.on("SIGWINCH", terminalResized);
   installSignals();
 
   const pageRef = createRef<WebViewHandle>();
@@ -368,8 +257,12 @@ export function createRoot(options: RootOptions = {}): Root {
   const root: Root = {
     ...engineRoot,
     displayScale: views.displayScale,
+    get pageZoom() {
+      return views.pageZoom;
+    },
+    tty,
     get hosted() {
-      return owner != null || embed != null;
+      return embed != null;
     },
     get info() {
       return engineRoot.info;
@@ -378,27 +271,23 @@ export function createRoot(options: RootOptions = {}): Root {
       debug("render", { width: engineRoot.info.width, height: engineRoot.info.height });
       engineRoot.render(
         <RootContext.Provider value={views}>
-          <PaneShell shell={shell}>{element}</PaneShell>
+          {element}
         </RootContext.Provider>,
       );
     },
     loadURL,
     loadFile: (file, options) => loadURL(pathToFileURL(path.resolve(file)).href, options),
-    setTitle(text: string) {
-      currentTitle = text || null;
-      engineRoot.setTitle(text);
-      record?.setTitle(currentTitle);
-      shell.changed();
-    },
-    stop(code = 0) {
-      shutdown(code);
+    stop(code = 0, stopOptions = {}) {
+      shutdown(code, stopOptions.terminalClosed ?? false);
     },
     relaunch: relaunchFd != null
       ? (request) => {
           fs.writeSync(relaunchFd, JSON.stringify(request));
-          shutdown(0);
+          shutdown(0, true);
         }
       : null,
+    resumeSupported: resume.supported,
+    setResume: (args) => resume.report(args),
   };
 
   try {
@@ -406,5 +295,7 @@ export function createRoot(options: RootOptions = {}): Root {
     if (hz > 0) engineRoot.setRender({ maxFps: hz });
   } catch {}
   liveRoots.add(root);
+  const screenSocket = launched[SCREEN_SOCKET_ENV];
+  if (screenSocket) stopServingScreen = serveScreen(screenSocket, () => engineRoot.queryLayout());
   return root;
 }

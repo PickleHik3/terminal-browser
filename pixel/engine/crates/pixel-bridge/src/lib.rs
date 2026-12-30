@@ -4,12 +4,13 @@ pub mod highlight;
 pub mod markdown;
 mod mend;
 pub mod ops;
+pub mod shader;
 
 use pixel_core::{Engine, EngineEvent, HostColors, fontdue};
 use serde_json::json;
 
 pub use events::event_json;
-pub use ops::{HostOps, IdMap, NoHostOps, OpOutcome, answer_layout_query, apply_ops};
+pub use ops::{HostOps, IdMap, NoHostOps, OpOutcome, answer_layout_query, apply_ops, measured_rects};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -22,7 +23,11 @@ const SYSTEM_UI_FONTS: &[&str] = &[
 ];
 
 fn load_font(candidates: &[&str], fallback: &'static [u8]) -> fontdue::Font {
-    let parse = |bytes: &[u8]| fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default());
+    let parse = |bytes: &[u8]| {
+        let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())?;
+        pixel_core::kerning::remember(bytes, &font);
+        Ok::<_, &str>(font)
+    };
     if cfg!(target_os = "macos") {
         for path in candidates {
             if let Ok(bytes) = std::fs::read(path)

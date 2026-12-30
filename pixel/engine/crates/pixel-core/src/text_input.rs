@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
-use crate::text_metrics::{char_advance, measure_marked};
+use crate::text_metrics::{advance_at, char_advance, measure_within};
 use crate::selection::{
     ClickGesture, ClickTracker, line_end, line_range_at, line_start, next_char, next_word_boundary,
     prev_char, prev_word_boundary, snap_to_boundary, word_range_at,
@@ -54,6 +54,7 @@ pub struct InputGeometry {
     pub px: f32,
     pub caret: CaretShape,
     pub max_width: Option<f32>,
+    pub height: f32,
 }
 
 impl InputGeometry {
@@ -76,6 +77,25 @@ impl InputGeometry {
         )
     }
 
+    pub fn char_at(
+        &self,
+        text: &str,
+        marks: &[Mark],
+        point: (f32, f32),
+        fonts: &[crate::fonts::Font],
+    ) -> Range<usize> {
+        let font = &fonts[self.font.min(fonts.len() - 1)];
+        point_to_char(
+            text,
+            point.0 - self.origin.0,
+            point.1 - self.origin.1,
+            font,
+            self.px,
+            self.max_width,
+            marks,
+        )
+    }
+
     pub fn caret_rect(
         &self,
         text: &str,
@@ -84,7 +104,7 @@ impl InputGeometry {
         fonts: &[crate::fonts::Font],
     ) -> PxRect {
         let font = &fonts[self.font.min(fonts.len() - 1)];
-        let (x, y) = caret_point(self.caret, text, cursor, font, self.px, self.max_width, marks);
+        let (x, y) = caret_point(self.caret, text, cursor, font, self.px, self.max_width, self.height, marks);
         PxRect {
             x: self.origin.0 + x,
             y: self.origin.1 + y,
@@ -123,14 +143,17 @@ pub(crate) fn caret_point(
     font: &crate::fonts::Font,
     px: f32,
     wrap: Option<f32>,
+    height: f32,
     marks: &[Mark],
 ) -> (f32, f32) {
     let (x, y) = offset_to_point(text, cursor, font, px, wrap, marks);
     let width = caret_width(shape, text, cursor, font, px, marks);
+    let line = line_height(font, px);
     match wrap {
-        Some(room) if shape != CaretShape::Bar && x + width > room => {
-            if cursor >= text.len() {
-                (0.0, y + line_height(font, px))
+        Some(room) if shape == CaretShape::Bar => (x.min(room - crate::wrap::WRAP_SLACK - width).max(0.0), y),
+        Some(room) if x + width > room => {
+            if cursor >= text.len() && y + 2.0 * line <= height + 0.5 {
+                (0.0, y + line)
             } else {
                 (x.min(room - width).max(0.0), y)
             }
@@ -455,7 +478,12 @@ impl TextInput {
         if self.delete_selection() {
             return;
         }
-        let start = self.left_boundary(granularity);
+        let boundary = self.left_boundary(granularity);
+        let start = if boundary == self.cursor {
+            prev_char(&self.text, self.cursor)
+        } else {
+            boundary
+        };
         let kind = if granularity == Granularity::Char {
             EditKind::Backspace
         } else {
@@ -634,7 +662,7 @@ impl TextInput {
         let line = line_of_offset(&lines, self.cursor);
         let range = &lines[line];
         let x = self.goal_x.unwrap_or_else(|| {
-            measure_marked(font, &self.text, range.start..self.cursor, px, &self.marks)
+            measure_within(font, &self.text, range.start..self.cursor, range.end, px, &self.marks)
         });
         let target = if up {
             if line == 0 {
@@ -918,7 +946,7 @@ impl TextInput {
         match (mouse.kind, mouse.button) {
             (MouseKind::Down, MouseButton::Left) => {
                 let offset = geometry.offset_at(&self.text, &self.marks, point, fonts);
-                match ClickGesture::from_count(self.clicks.register(point, Instant::now())) {
+                match ClickGesture::from_count(self.clicks.register(point, Some(0), Instant::now())) {
                     ClickGesture::Place => {
                         self.set_cursor(offset, false);
                         self.selecting = true;
@@ -960,7 +988,7 @@ pub fn offset_to_point(
     let line = line_of_offset(&lines, offset);
     let start = lines[line].start;
     (
-        measure_marked(font, text, start..offset.max(start), px, marks),
+        measure_within(font, text, start..offset.max(start), lines[line].end, px, marks),
         line as f32 * line_height(font, px),
     )
 }
@@ -979,6 +1007,28 @@ pub fn point_to_offset(
     nearest_column(text, lines[line].clone(), x, font, px, marks)
 }
 
+pub fn point_to_char(
+    text: &str,
+    x: f32,
+    y: f32,
+    font: &crate::fonts::Font,
+    px: f32,
+    wrap: Option<f32>,
+    marks: &[Mark],
+) -> Range<usize> {
+    let lines = wrap_lines(text, font, px, wrap, marks);
+    let line = ((y / line_height(font, px)).floor().max(0.0) as usize).min(lines.len() - 1);
+    let line = lines[line].clone();
+    let mut pen = 0.0;
+    for (i, c) in text[line.clone()].char_indices() {
+        pen += advance_at(font, text, c, line.start + i, line.end, px, marks);
+        if x < pen {
+            return line.start + i..line.start + i + c.len_utf8();
+        }
+    }
+    line.end..line.end
+}
+
 fn nearest_column(
     text: &str,
     line: Range<usize>,
@@ -989,7 +1039,7 @@ fn nearest_column(
 ) -> usize {
     let mut pen = 0.0;
     for (i, c) in text[line.clone()].char_indices() {
-        let advance = char_advance(font, c, line.start + i, px, marks);
+        let advance = advance_at(font, text, c, line.start + i, line.end, px, marks);
         if x < pen + advance / 2.0 {
             return line.start + i;
         }
@@ -1001,6 +1051,7 @@ fn nearest_column(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_metrics::measure_marked;
 
     static FONT_BYTES: &[u8] =
         include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -1035,6 +1086,23 @@ mod tests {
         i.delete_backward(Granularity::Word);
         assert_eq!(i.text(), "hello ");
         assert_eq!(i.cursor(), 6);
+    }
+
+    #[test]
+    fn deleting_to_the_line_start_removes_the_line_break_when_already_there() {
+        let mut i = input("one\n\ntwo", 4);
+        i.delete_backward(Granularity::Line);
+        assert_eq!((i.text(), i.cursor()), ("one\ntwo", 3));
+        i.delete_backward(Granularity::Line);
+        assert_eq!((i.text(), i.cursor()), ("\ntwo", 0));
+        i.delete_backward(Granularity::Line);
+        assert_eq!((i.text(), i.cursor()), ("\ntwo", 0));
+
+        let mut i = input("one\ntwo", 4);
+        i.delete_backward(Granularity::Line);
+        assert_eq!((i.text(), i.cursor()), ("onetwo", 3));
+        assert!(i.undo());
+        assert_eq!((i.text(), i.cursor()), ("one\ntwo", 4));
     }
 
     #[test]
@@ -1492,6 +1560,7 @@ mod tests {
             px: 16.0,
             caret: CaretShape::Bar,
             max_width: None,
+            height: f32::INFINITY,
         };
         let text = "hello world";
         let mut i = input(text, 0);

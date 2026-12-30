@@ -85,7 +85,7 @@ if [ -n "$DARWIN_ARCH" ]; then
   APP="$STAGE/electron/terminal-browser.app"
   "$ROOT/scripts/brand-app.sh" "$ELECTRON_DIST/Electron.app" "$APP" dev.zenbu.terminal-browser
   ELECTRON_EXE="electron/terminal-browser.app/Contents/MacOS/terminal-browser"
-  NATIVE_SCROLL='export NATIVE_SCROLL_HELPER="${NATIVE_SCROLL_HELPER:-$ROOT/bin/native-scroll-helper}"'
+  NATIVE_SCROLL='export NATIVE_SCROLL_HELPER="$ROOT/bin/native-scroll-helper"'
   FUSE_TARGET="$APP"
 else
   cp -a "$ELECTRON_DIST/." "$STAGE/electron/"
@@ -107,6 +107,10 @@ grep -q "RunAsNode is Enabled" "$OUT/fuses.txt"
 
 cat > "$STAGE/bin/terminal-browser" <<EOF
 #!/bin/sh
+case "\$0" in
+  /*) export TERMINAL_BROWSER_LAUNCHER="\$0" ;;
+  */*) export TERMINAL_BROWSER_LAUNCHER="\$PWD/\$0" ;;
+esac
 SELF="\$0"
 while [ -L "\$SELF" ]; do
   LINK="\$(readlink "\$SELF")"

@@ -3,11 +3,14 @@ import net from "node:net";
 import path from "node:path";
 
 import { app } from "electron";
+import type { ResumeLauncher } from "@zenbu-labs/pixel";
 
 // why is this defined in pixel store?
-import { DAEMON_SOCKET } from "shared";
+import { DAEMON_SOCKET, ensureSocketsDir } from "shared";
+import { stopAgentBrowser, stopAllAgentBrowsers } from "./agent-browser";
 import { createSession } from "./session/session";
-import type { SessionHandle } from "./session/session";
+import { pruneSessions } from "./session/resume";
+import type { HeadlessOptions, SessionHandle, ViewContext } from "./session/session";
 import { servePages } from "./pages/scheme";
 
 // what
@@ -16,10 +19,12 @@ const IDLE_EXIT_MS = 15_000;
 
 interface OpenRequest {
   cmd: "open";
-  tty: string;
+  tty: string | null;
+  headless?: HeadlessOptions;
   argv?: string[];
   env?: Record<string, string | undefined>;
   cwd?: string;
+  launcher?: ResumeLauncher;
   build?: string;
 }
 
@@ -40,8 +45,9 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
     app.exit(3);
     return;
   }
-  fs.mkdirSync(path.dirname(DAEMON_SOCKET), { recursive: true });
+  ensureSocketsDir();
   fs.rmSync(DAEMON_SOCKET, { force: true });
+  await stopAllAgentBrowsers();
 
   const build = buildStamp();
   const sessions = new Map<string, SessionHandle>();
@@ -57,19 +63,31 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
   const scheduleIdleExit = () => {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      if (sessions.size === 0) app.exit(0);
+      if (sessions.size > 0) return;
+      pruneSessions();
+      app.exit(0);
     }, IDLE_EXIT_MS);
   };
   scheduleIdleExit();
 
+  const forget = (sessionKey: string) => {
+    sessions.delete(sessionKey);
+    void stopAgentBrowser(sessionKey);
+  };
+
+  const exitAfterAgents = (code: number, delay: number) => {
+    if (sessions.size === 0) pruneSessions();
+    void stopAllAgentBrowsers().finally(() => setTimeout(() => app.exit(code), delay));
+  };
+
   const stopEverything = (code: number) => {
     for (const open of [...sessions.values()]) {
       try {
-        open.close();
+        open.close(0, { terminalClosed: true });
       } catch {}
     }
     sessions.clear();
-    setTimeout(() => app.exit(code), 200);
+    exitAfterAgents(code, 200);
   };
   process.on("SIGINT", () => stopEverything(130));
   process.on("SIGTERM", () => stopEverything(143));
@@ -77,6 +95,7 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
   const server = net.createServer((connection) => {
     let key: string | null = null;
     let session: SessionHandle | null = null;
+    let viewed: SessionHandle | null = null;
     const reply = (value: unknown) => {
       try {
         connection.write(`${JSON.stringify(value)}\n`);
@@ -91,7 +110,7 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
         const line = buffer.slice(0, newline);
         buffer = buffer.slice(newline + 1);
         newline = buffer.indexOf("\n");
-        let message: Omit<OpenRequest, "cmd"> & { cmd: string };
+        let message: Omit<OpenRequest, "cmd"> & { cmd: string; key?: string; terminalClosed?: boolean };
         try {
           message = JSON.parse(line);
         } catch {
@@ -104,7 +123,8 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
             if (sessions.size === 0) app.exit(0);
             return;
           }
-          if (!message.tty) {
+          const headless = message.headless ?? null;
+          if (!message.tty && !headless) {
             reply({ ok: false, error: "no tty" });
             connection.end();
             return;
@@ -112,16 +132,20 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
           if (idleTimer) clearTimeout(idleTimer);
           key = `${process.pid}-${++seq}`;
           const sessionKey = key;
+          const { OSC7577_TOKEN: resumeToken, ...env } = message.env ?? {};
           try {
             session = createSession({
-              tty: message.tty,
+              tty: message.tty ?? undefined,
+              headless,
               key: sessionKey,
               argv: message.argv ?? [],
-              env: message.env ?? {},
+              env,
               cwd: message.cwd ?? process.cwd(),
               cdpPort,
+              launcher: message.launcher ?? null,
+              resumeToken,
               onClose: (code) => {
-                sessions.delete(sessionKey);
+                forget(sessionKey);
                 reply({ event: "closed", code });
                 connection.end();
                 scheduleIdleExit();
@@ -134,24 +158,63 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
             return;
           }
           sessions.set(sessionKey, session);
-          reply({ ok: true, session: sessionKey, pid: process.pid });
+          const reported = () => reply({ ok: true, session: sessionKey, pid: process.pid });
+          if (headless) {
+            key = null;
+            void session.ready.then(reported);
+          } else reported();
+        } else if (message.cmd === "attach" && !session && !viewed) {
+          const target = sessions.get(message.key ?? "");
+          let refusal = target ? null : `no browser ${message.key}`;
+          if (target && !target.headless) refusal = `${message.key} is already opened`;
+          else if (target?.attached) refusal = `${message.key} is already attached in another pane`;
+          if (!message.tty) refusal ??= "attach needs a terminal";
+          if (!target || refusal) {
+            reply({ ok: false, error: refusal });
+            connection.end();
+            return;
+          }
+          const { OSC7577_TOKEN: _token, ...env } = message.env ?? {};
+          const view: ViewContext = {
+            tty: message.tty ?? undefined,
+            env,
+            cwd: message.cwd ?? process.cwd(),
+            launcher: null,
+            resumeToken: undefined,
+            onClose: (code) => {
+              viewed = null;
+              reply({ event: "closed", code });
+              connection.end();
+            },
+          };
+          try {
+            target.attach(view);
+          } catch (error) {
+            reply({ ok: false, error: String(error) });
+            connection.end();
+            return;
+          }
+          viewed = target;
+          reply({ ok: true, session: message.key, pid: process.pid });
         } else if (message.cmd === "resize") {
-          session?.nudgeResize();
+          (session ?? viewed)?.nudgeResize();
         } else if (message.cmd === "close") {
-          session?.close();
+          viewed?.detach();
+          session?.close(0, { terminalClosed: message.terminalClosed === true });
         } else if (message.cmd === "shutdown") {
           reply({ ok: true, sessions: sessions.size });
           connection.end();
-          setTimeout(() => app.exit(0), 50);
+          exitAfterAgents(0, 50);
         }
       }
     });
     connection.on("error", () => {});
     connection.on("close", () => {
+      viewed?.detach();
       if (key && sessions.has(key)) {
         const orphan = sessions.get(key)!;
-        sessions.delete(key);
-        orphan.close();
+        forget(key);
+        orphan.close(0, { terminalClosed: true });
         scheduleIdleExit();
       }
     });

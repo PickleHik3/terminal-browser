@@ -7,6 +7,13 @@ use super::tiles::{TILE_Z, Tile, intersect, mark_dirty, mask_outside, tiles_for}
 use pixel_raster::PixelFrame as Frame;
 use pixel_core::surfaces::{OpaqueArea, Rect};
 
+enum Prepared {
+    Unchanged,
+    Empty,
+    Clear,
+    Pixels(Vec<u8>),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Patched {
     pub(super) live: Vec<Patch>,
@@ -17,7 +24,7 @@ pub(crate) struct Patched {
     pub(super) opaque_shape_changed: bool,
     pub(super) ui_over_surfaces: Vec<Rect>,
     pub(super) tiles: Vec<Tile>,
-    pub(super) layer: Option<super::layer::Layer>,
+    pub(super) layers: Vec<super::layer::Layer>,
     pub(super) web: Option<super::webview::WebLayers>,
     pub(super) ids: super::layer::ImageIds,
     pub(super) last_draw: Option<std::time::Instant>,
@@ -38,7 +45,7 @@ const IDLE_COMPACT_MAX_UNION_PX: u64 = 400 * 400;
 
 impl Patched {
     pub(crate) fn holds_a_frame(&self) -> bool {
-        self.layer.as_ref().is_some_and(super::layer::Layer::holding) || self.web.as_ref().is_some_and(super::webview::WebLayers::holding)
+        self.layers.iter().any(super::layer::Layer::holding) || self.web.as_ref().is_some_and(super::webview::WebLayers::holding)
     }
 
     pub(super) fn opaque_rects(&self) -> Vec<Rect> {
@@ -46,7 +53,7 @@ impl Patched {
     }
 
     fn tile_holes(&self) -> Vec<Rect> {
-        self.opaque_rects().into_iter().chain(self.layer.as_ref().map(|layer| layer.area)).chain(self.web.as_ref().map(|web| web.area)).collect()
+        self.opaque_rects().into_iter().chain(self.layers.iter().map(|layer| layer.area)).chain(self.web.as_ref().map(|web| web.area)).collect()
     }
 }
 
@@ -94,19 +101,37 @@ impl Kitty {
             &mut self.patches.ui_over_surfaces,
             frame.ui_over_surfaces.iter().map(|r| r.clamped(size.0, size.1)).filter(|r| !r.is_empty()).collect(),
         );
-        let layer = frame.layer.filter(|_| self.patches.opaque.is_empty() && web.is_none());
-        if layer.map(|l| l.area) != self.patches.layer.as_ref().map(|l| l.area) {
+        let layers = if self.patches.opaque.is_empty() && web.is_none() { frame.layers } else { &[] };
+        if layers.iter().map(|l| l.area).ne(self.patches.layers.iter().map(|l| l.area)) {
             pixel_core::profiler::span("present.new_layer", || {
-                if let Some(old) = self.patches.layer.take() {
-                    old.delete_all(out, &mut self.patches.ids);
-                }
                 let stripe_px = super::stripe_px_for(self.identity, super::layer::STRIPE_PX, size.1);
                 let keep = super::keep_screens_for(self.identity);
-                self.patches.layer = layer.map(|l| super::layer::Layer::new(l.area, stripe_px).keeping(keep));
+                let mut old = std::mem::take(&mut self.patches.layers);
+                for (depth, planned) in layers.iter().enumerate() {
+                    let kept = old.iter().position(|l| l.area == planned.area).or_else(|| old.iter().position(|l| l.same_columns(planned.area) && !layers.iter().any(|other| other.area == l.area)));
+                    let mut layer = match kept {
+                        Some(at) => old.remove(at).shown_in(planned.area),
+                        None => super::layer::Layer::new(planned.area, stripe_px).keeping(keep),
+                    };
+                    layer.at_depth(depth as u32, out);
+                    self.patches.layers.push(layer);
+                }
+                for gone in old {
+                    gone.delete_all(out, &mut self.patches.ids);
+                }
+                let count = self.patches.layers.len().max(1) as u64;
+                for layer in &mut self.patches.layers {
+                    layer.share_hidden_budget(super::layer::HIDDEN_STRIPS_BUDGET_BYTES / count);
+                }
             });
-            self.patches.opaque_shape_changed = true;
+            let base_is_clear = self.patches.base == Some(size) && on_screen.is_empty() && self.patches.opaque.is_empty() && web.is_none() && web_before.is_none();
+            if base_is_clear && !self.patches.opaque_shape_changed && !self.patches.tiles.is_empty() {
+                self.relayout_tiles(size, out);
+            } else {
+                self.patches.opaque_shape_changed = true;
+            }
         }
-        let damage = self.patches.refine_damage(frame, &previous_ui);
+        let damage = self.patches.damage(frame, &previous_ui);
         let opaque_rects = self.patches.opaque_rects();
         let mut opaque_damage = Vec::new();
         for rect in &damage {
@@ -124,7 +149,7 @@ impl Kitty {
             choose_transmit_strategy(&self.patches, size, &opaque_damage)
         };
         self.overlay_frame(size);
-        self.patches.stats.record(&strategy, size, !frame.repainted.is_empty(), !frame.changed.is_empty());
+        self.patches.stats.record(&strategy, size);
         self.patches.last_draw = Some(std::time::Instant::now());
         let recording = pixel_core::profiler::is_recording();
         let strategy_line = recording.then(|| match &strategy {
@@ -150,9 +175,9 @@ impl Kitty {
         };
         let (tile_bytes, tiles) = pixel_core::profiler::span("present.tiles", || self.send_dirty_tiles(frame, &damage, out))?;
         written += tile_bytes;
-        if let Some(layer) = layer {
+        if !layers.is_empty() {
             let start = out.len();
-            pixel_core::profiler::span("present.layer", || self.draw_layer(frame, layer, out))?;
+            pixel_core::profiler::span("present.layer", || self.draw_layers(frame, layers, out))?;
             written += out.len() - start;
         }
         if web.is_some() {
@@ -165,11 +190,9 @@ impl Kitty {
             pixel_core::logging::debug(
                 "present",
                 format!(
-                    "draw: in changed {} ({} px) repainted {} ({} px); refined {} ({} px): {}; opaque {} ({} px); shape changed {}; {}; tiles dirty {} unchanged {} cleared {} sent {} ({} px): {}",
+                    "draw: changed {} ({} px); damage {} ({} px): {}; opaque {} ({} px); shape changed {}; {}; tiles dirty {} unchanged {} cleared {} sent {} ({} px): {}",
                     frame.changed.len(),
                     area(frame.changed),
-                    frame.repainted.len(),
-                    area(frame.repainted),
                     damage.len(),
                     area(&damage),
                     rects(damage.iter().copied()),
@@ -192,37 +215,84 @@ impl Kitty {
         Ok(written)
     }
 
+    fn relayout_tiles(&mut self, size: (u32, u32), out: &mut Vec<u8>) {
+        let mut old = std::mem::take(&mut self.patches.tiles);
+        let mut tiles = tiles_for(size, &self.patches.tile_holes(), super::tile_px_for(self.identity, size));
+        let mut kept = std::collections::HashSet::new();
+        let mut fresh = Vec::new();
+        for (index, tile) in tiles.iter_mut().enumerate() {
+            match old.iter().position(|was| was.rect == tile.rect) {
+                Some(at) => {
+                    *tile = old.swap_remove(at);
+                    kept.insert(tile.id);
+                }
+                None => fresh.push(index),
+            }
+        }
+        for gone in old.iter().filter(|tile| tile.sent) {
+            out.extend_from_slice(&crate::kitty::kitty_delete_one(gone.id));
+        }
+        let mut free = (super::tiles::FIRST_TILE_ID..).filter(|id| !kept.contains(id));
+        for index in fresh {
+            tiles[index].id = free.next().expect("ids outnumber tiles");
+        }
+        self.patches.tiles = tiles;
+    }
+
     fn send_dirty_tiles(&mut self, frame: Frame<'_>, damage: &[Rect], out: &mut Vec<u8>) -> io::Result<(usize, TileReport)> {
         let canvas = frame.canvas;
         let size = (canvas.width, canvas.height);
         let start = out.len();
         mark_dirty(&mut self.patches.tiles, damage);
         let mut report = TileReport::default();
-        for index in 0..self.patches.tiles.len() {
+        // Comparing a tile with what is on screen and preparing its pixels touch only that tile, so dirty tiles do
+        // that work on several threads; handing them to the terminal stays in order on this one.
+        let patches = &self.patches;
+        let prepared: Vec<(usize, Rect, Prepared)> = {
+            use rayon::prelude::*;
+            let dirty: Vec<usize> = (0..patches.tiles.len()).filter(|&i| patches.tiles[i].dirty).collect();
+            pixel_core::parallel::pool().install(|| dirty
+                .into_par_iter()
+                .map(|index| {
+                    let tile = &patches.tiles[index];
+                    let rect = tile.rect.clamped(size.0, size.1);
+                    let unchanged = tile.sent && patches.changed_within(canvas, rect).is_none();
+                    let work = if unchanged {
+                        Prepared::Unchanged
+                    } else if rect.is_empty() {
+                        Prepared::Empty
+                    } else if super::transparent(canvas, rect) {
+                        Prepared::Clear
+                    } else {
+                        let mut pixels = vec![0u8; rect.area() as usize * 4];
+                        super::copy_rect_into(canvas, rect, frame.premultiplied, &mut pixels);
+                        Prepared::Pixels(pixels)
+                    };
+                    (index, rect, work)
+                })
+                .collect())
+        };
+        for (index, rect, work) in prepared {
             let tile = self.patches.tiles[index].clone();
-            if !tile.dirty {
-                continue;
-            }
             report.dirty += 1;
-            let rect = tile.rect.clamped(size.0, size.1);
             let mut now_sent = tile.sent;
-            let unchanged = tile.sent && self.patches.changed_within(canvas, rect).is_none();
-            if unchanged {
-                report.unchanged += 1;
-            }
-            if !rect.is_empty() && !unchanged {
-                if super::transparent(canvas, rect) {
+            match work {
+                Prepared::Unchanged => report.unchanged += 1,
+                Prepared::Empty => self.patches.remember_exact(canvas, rect),
+                Prepared::Clear => {
                     if tile.sent {
                         out.extend_from_slice(&crate::kitty::kitty_delete_one(tile.id));
                         now_sent = false;
                         report.cleared += 1;
                     }
-                } else {
-                    self.place_image(out, tile.id, rect, TILE_Z, tile.sent, |buf| super::copy_rect_into(canvas, rect, frame.premultiplied, buf))?;
+                    self.patches.remember_exact(canvas, rect);
+                }
+                Prepared::Pixels(pixels) => {
+                    self.place_image(out, tile.id, rect, TILE_Z, tile.sent, |buf| buf.copy_from_slice(&pixels))?;
                     now_sent = true;
                     report.sent.push(rect);
+                    self.patches.remember_exact(canvas, rect);
                 }
-                self.patches.remember_exact(canvas, rect);
             }
             let tile = &mut self.patches.tiles[index];
             tile.dirty = false;
@@ -312,23 +382,22 @@ impl Kitty {
             prelude.extend_from_slice(&crate::kitty::kitty_delete_one(patch.id));
         }
         let size = (canvas.width, canvas.height);
-        if self.patches.opaque_shape_changed || self.patches.tiles.is_empty() || self.patches.base != Some(size) {
+        let relayout = self.patches.opaque_shape_changed || self.patches.tiles.is_empty() || self.patches.base != Some(size);
+        if relayout {
             for tile in self.patches.tiles.iter().filter(|t| t.sent) {
                 prelude.extend_from_slice(&crate::kitty::kitty_delete_one(tile.id));
             }
             self.patches.tiles = tiles_for(size, &self.patches.tile_holes(), super::tile_px_for(self.identity, size));
             self.patches.opaque_shape_changed = false;
-        } else if !matches!(reason, Flatten::Idle) {
-            // An idle frame repeats the last one, so the tiles on the terminal are right as they are.
-            for tile in &mut self.patches.tiles {
-                tile.dirty = true;
-                tile.sent = false;
+            self.patches.reset_screen(canvas);
+        } else {
+            for rect in self.patches.opaque_rects() {
+                self.patches.remember_exact(canvas, rect);
             }
         }
         self.patches.next_z = FIRST_PATCH_Z;
         self.patches.base = Some(size);
         self.patches.last_flatten = Some(std::time::Instant::now());
-        self.patches.reset_screen(canvas);
         let mut pixels = super::straight_pixels(canvas, frame.premultiplied).into_owned();
         mask_outside(&mut pixels, canvas.width, canvas.height, &self.patches.opaque_rects());
         self.draw_full(canvas, &pixels, &prelude, out)
@@ -376,6 +445,132 @@ impl Kitty {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::screen_model::ScreenModel;
+    use pixel_raster::Canvas;
+
+    const SIZE: (u32, u32) = (512, 384);
+    const MODAL: Rect = Rect { x: 128, y: 96, w: 256, h: 192 };
+
+    fn kitty() -> Kitty {
+        let mut kitty = Kitty::blank(crate::Output::new(Box::new(io::sink()), None), crate::wrapper::Wrapper::None, None);
+        kitty.present = super::super::Presenter::Patched;
+        kitty
+    }
+
+    fn painted(behind: [u8; 4], modal: Option<[u8; 4]>) -> Canvas {
+        let mut canvas = Canvas::new(SIZE.0, SIZE.1);
+        for (i, px) in canvas.pixels.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i as u32 % SIZE.0, i as u32 / SIZE.0);
+            let inside = MODAL.intersects(Rect { x, y, w: 1, h: 1 });
+            px.copy_from_slice(&modal.filter(|_| inside).unwrap_or(behind));
+        }
+        canvas
+    }
+
+    fn draw(kitty: &mut Kitty, model: &mut ScreenModel, canvas: &Canvas, opaque: &[OpaqueArea]) -> Vec<u8> {
+        let frame = Frame { canvas, premultiplied: false, changed: &[Rect::sized(SIZE.0, SIZE.1)], opaque, ui_over_surfaces: &[], layers: &[], surfaces: None };
+        let mut out = Vec::new();
+        kitty.draw_patched(frame, &mut out).unwrap();
+        model.feed(&out, kitty.cell());
+        out
+    }
+
+    fn idle_flatten(kitty: &mut Kitty, model: &mut ScreenModel, canvas: &Canvas, opaque: &[OpaqueArea]) {
+        let frame = Frame { canvas, premultiplied: false, changed: &[], opaque, ui_over_surfaces: &[], layers: &[], surfaces: None };
+        let mut out = Vec::new();
+        kitty.flatten(frame, Flatten::Idle, &mut out).unwrap();
+        model.feed(&out, kitty.cell());
+    }
+
+    fn rows(height: u32) -> Canvas {
+        let mut canvas = Canvas::new(SIZE.0, height);
+        for (i, px) in canvas.pixels.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i as u32 % SIZE.0, i as u32 / SIZE.0);
+            px.copy_from_slice(&[(y % 251) as u8, (x % 13) as u8, (y / 251) as u8, 255]);
+        }
+        canvas
+    }
+
+    fn draw_layer(kitty: &mut Kitty, model: &mut ScreenModel, canvas: &Canvas, area: Rect) -> String {
+        let layers = [pixel_raster::ScrollLayer { unchanged: false, area, origin_y: 0, serial: 0, moved: None, under: Vec::new(), overlays: Vec::new() }];
+        let frame = Frame { canvas, premultiplied: false, changed: &[Rect::sized(canvas.width, canvas.height)], opaque: &[], ui_over_surfaces: &[], layers: &layers, surfaces: None };
+        let mut out = Vec::new();
+        kitty.draw_patched(frame, &mut out).unwrap();
+        model.feed(&out, kitty.cell());
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn a_layer_that_gives_rows_to_a_header_keeps_its_stripes_and_only_the_tiles_beside_it_are_sent() {
+        let (mut kitty, mut model) = (kitty(), ScreenModel::default());
+        let canvas = rows(SIZE.1 + 64);
+        let whole = Rect { x: 0, y: 0, w: SIZE.0, h: SIZE.1 };
+        let below = Rect { y: 40, h: SIZE.1 - 40, ..whole };
+        draw_layer(&mut kitty, &mut model, &canvas, whole);
+        assert_eq!(model.mismatch(&canvas, false), None);
+
+        let whole_frame = format!("s={},v={},", canvas.width, canvas.height);
+        for area in [below, whole, below] {
+            let out = draw_layer(&mut kitty, &mut model, &canvas, area);
+            assert_eq!(model.mismatch(&canvas, false), None);
+            assert_eq!(out.matches("a=t,").count(), 0, "the rows still in the layer were uploaded again");
+            assert!(!out.contains(&whole_frame), "the whole frame was sent again");
+        }
+        let out = draw_layer(&mut kitty, &mut model, &canvas, below);
+        assert_eq!(out.matches("a=T,").count(), 0, "nothing changed, so no tile is sent");
+    }
+
+    #[test]
+    fn closing_a_modal_right_after_an_idle_flatten_deletes_the_tiles_around_it() {
+        let (mut kitty, mut model) = (kitty(), ScreenModel::default());
+        let modal = [OpaqueArea { surface: None, rect: MODAL }];
+        let open = painted([40, 40, 40, 160], Some([20, 20, 20, 255]));
+        draw(&mut kitty, &mut model, &open, &modal);
+        assert_eq!(model.mismatch(&open, false), None);
+        idle_flatten(&mut kitty, &mut model, &open, &modal);
+        assert_eq!(model.mismatch(&open, false), None);
+
+        let closed = painted([0, 0, 0, 0], None);
+        draw(&mut kitty, &mut model, &closed, &[]);
+        assert_eq!(model.mismatch(&closed, false), None, "the dimmed tiles from while the modal was open stay on screen");
+    }
+
+    #[test]
+    fn a_tile_that_goes_blank_after_an_idle_flatten_is_deleted() {
+        let (mut kitty, mut model) = (kitty(), ScreenModel::default());
+        let modal = [OpaqueArea { surface: None, rect: MODAL }];
+        let open = painted([40, 40, 40, 160], Some([20, 20, 20, 255]));
+        draw(&mut kitty, &mut model, &open, &modal);
+        idle_flatten(&mut kitty, &mut model, &open, &modal);
+
+        let blank = painted([0, 0, 0, 0], Some([20, 20, 20, 255]));
+        draw(&mut kitty, &mut model, &blank, &modal);
+        assert_eq!(model.mismatch(&blank, false), None, "a tile that turned transparent keeps showing what it last drew");
+    }
+
+    #[test]
+    fn an_idle_flatten_leaves_tiles_that_still_show_the_canvas_alone() {
+        let (mut kitty, mut model) = (kitty(), ScreenModel::default());
+        let modal = [OpaqueArea { surface: None, rect: MODAL }];
+        let open = painted([40, 40, 40, 160], Some([20, 20, 20, 255]));
+        draw(&mut kitty, &mut model, &open, &modal);
+        idle_flatten(&mut kitty, &mut model, &open, &modal);
+
+        let out = draw(&mut kitty, &mut model, &open, &modal);
+        let tiles_sent = String::from_utf8_lossy(&out)
+            .split("\x1b_G")
+            .filter(|command| command.starts_with("a=T"))
+            .filter_map(|command| command.split(',').find_map(|kv| kv.strip_prefix("i=")).and_then(|id| id.parse::<u32>().ok()))
+            .filter(|id| *id >= super::super::tiles::FIRST_TILE_ID)
+            .count();
+        assert_eq!(tiles_sent, 0, "unchanged tiles were sent again");
+        assert_eq!(model.mismatch(&open, false), None);
+    }
+}
+
+#[cfg(test)]
+mod quiet_page_tests {
     use super::super::Presenter;
     use super::*;
     use pixel_raster::Canvas;
@@ -397,7 +592,7 @@ mod tests {
 
     fn draw_page(kitty: &mut Kitty, canvas: &Canvas, changed: Rect, page: Rect) -> Vec<u8> {
         let opaque = [OpaqueArea { surface: Some(1), rect: page }];
-        let frame = Frame { canvas, premultiplied: false, changed: &[changed], repainted: &[], opaque: &opaque, ui_over_surfaces: &[], layer: None, surfaces: None };
+        let frame = Frame { canvas, premultiplied: false, changed: &[changed], opaque: &opaque, ui_over_surfaces: &[], layers: &[], surfaces: None };
         let mut out = Vec::new();
         kitty.draw_patched(frame, &mut out).unwrap();
         out
@@ -406,7 +601,7 @@ mod tests {
     fn go_quiet(kitty: &mut Kitty, canvas: &Canvas) {
         let long_ago = Instant::now().checked_sub(IDLE_FLATTEN_AFTER).unwrap();
         kitty.patches.last_draw = Some(long_ago);
-        let frame = Frame { canvas, premultiplied: false, changed: &[], repainted: &[], opaque: &[], ui_over_surfaces: &[], layer: None, surfaces: None };
+        let frame = Frame { canvas, premultiplied: false, changed: &[], opaque: &[], ui_over_surfaces: &[], layers: &[], surfaces: None };
         kitty.flatten_if_idle(frame).unwrap();
     }
 

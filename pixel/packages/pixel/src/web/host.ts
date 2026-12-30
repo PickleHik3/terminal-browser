@@ -1,5 +1,5 @@
 import { BrowserWindow, screen } from "electron";
-import type { EngineKeyEvent, PastedImage, PointerEvent, PointerShape, Surface, TouchEvent, WheelEvent } from "../react";
+import type { EngineKeyEvent, PasteEvent, PointerEvent, PointerShape, Surface, SurfaceCapture, TouchEvent, WheelEvent } from "../react";
 import {
   allowClipboardRead,
   currentDeviceEmulation,
@@ -11,8 +11,11 @@ import {
 } from "./browser-session";
 import type { DownloadProgress, PermissionCheck, PermissionGate, PermissionRequest, ProxySetting } from "./browser-session";
 import { cursorShapeFor } from "./cursor";
+import { PageDialogs } from "./dialogs";
+import type { DialogHandler } from "./dialogs";
 import { DevtoolsWindow } from "./devtools";
 import { FaviconCache } from "./favicon";
+import { untilFirstDocument, untilRendered } from "./first-render";
 import type { DevtoolsAction } from "./devtools";
 import { frameRate, onFrameRateChange } from "./frame-rate";
 import { PageInput } from "./input";
@@ -21,7 +24,7 @@ import { presentPaint } from "./paint";
 import { PopupWindow } from "./popup";
 import { prepareSession } from "./session";
 import { colorSchemeFor, cssSize, initialWebViewState } from "./types";
-import type { DevtoolsDock, SurfaceLayout, WebViewState } from "./types";
+import type { DevtoolsDock, ScreenSize, SurfaceLayout, WebViewState } from "./types";
 import { scaleZoom, stepZoom } from "./zoom";
 import type { ZoomDirection } from "./zoom";
 
@@ -29,6 +32,13 @@ export const QUIT_URL = "pixel://quit";
 
 export type OpenWindowDecision = "popup" | "deny" | "navigate";
 export type OpenWindowPolicy = OpenWindowDecision | ((details: Electron.HandlerDetails) => OpenWindowDecision);
+
+type UnloadAction =
+  | { kind: "navigate"; url: string }
+  | { kind: "back" }
+  | { kind: "forward" }
+  | { kind: "reload" }
+  | { kind: "close" };
 
 export function defaultOpenWindow(details: Electron.HandlerDetails): OpenWindowDecision {
   return details.disposition === "new-window" ? "popup" : "navigate";
@@ -77,6 +87,11 @@ function windowOptions(
   };
 }
 
+export interface PageSurfaces {
+  page: Surface;
+  popup: Surface;
+}
+
 export interface HostOptions {
   url: string;
   background: string;
@@ -87,20 +102,21 @@ export interface HostOptions {
 }
 
 const MOBILE_CSS_WIDTH = 412;
+const PHONE_SCALE = 2.625;
 
 export class PageHost {
-  readonly surface: Surface;
-  private readonly popupSurface: Surface;
+  private surfaces: PageSurfaces | null = null;
   private readonly window: BrowserWindow;
   private readonly browserWindowOptions: BrowserWindowOptions;
-  private readonly onState: (state: WebViewState) => void;
+  onState: ((state: WebViewState) => void) | null = null;
   private renderScale: number;
   // A phone shows about 412 CSS pixels across whatever its pixel width. A mobile window's layout
   // scale is raised to make it so, which the offscreen renderer takes as its own device scale, so
   // the page is laid out and rastered at that size with no size emulation (an emulated size
   // sticks to the renderer process, which later windows of the same site share). Fixed for the
   // window's life: a site-mode change reopens the tabs.
-  private readonly mobileZoom: number;
+  readonly mobileZoom: number;
+  private overridesReady = currentDeviceEmulation() === null;
   private layout: SurfaceLayout;
   private state: WebViewState;
   private stopped = false;
@@ -114,14 +130,17 @@ export class PageHost {
   private faviconSeq = 0;
   private findText = "";
   private cdpAttached = false;
+  private cdpReady: Promise<void> | null = null;
   private cdpEventHandlers = new Map<string, (params: unknown) => void>();
   private readonly onDisplayChange = () => {
     if (this.stopped) return;
     this.applyFrameRate();
   };
   private visible = true;
+  private terminalVisible = true;
   private framePinned = false;
   private wholeSurfaceNext = true;
+  private screenSize: ScreenSize | null = null;
   private lastFrameSize: { width: number; height: number } | null = null;
   onFrameSubmitted: (() => void) | null = null;
   cursorShape: PointerShape = "default";
@@ -130,6 +149,12 @@ export class PageHost {
   onQuit: (() => void) | null = null;
   onDownload: ((progress: DownloadProgress) => void) | null = null;
   onPermission: PermissionGate | null = null;
+  onDialog: DialogHandler | null = null;
+  private readonly dialogs = new PageDialogs(() => this.onDialog);
+  private unloadAction: UnloadAction | null = null;
+  private leaving = false;
+  private closeRequest: Promise<boolean> | null = null;
+  private resolveClose: ((closed: boolean) => void) | null = null;
   private readonly popups: PopupWindow[] = [];
   onPopupChange: (() => void) | null = null;
   get popup(): PopupWindow | null {
@@ -147,22 +172,13 @@ export class PageHost {
   onContextMenu: ((params: Electron.ContextMenuParams) => void) | null = null;
   onClosed: (() => void) | null = null;
 
-  constructor(
-    surface: Surface,
-    popupSurface: Surface,
-    layout: SurfaceLayout,
-    options: HostOptions,
-    onState: (state: WebViewState) => void,
-  ) {
+  constructor(layout: SurfaceLayout, options: HostOptions) {
     this.clipboardRead = options.clipboardRead;
     this.browserWindowOptions = options.browserWindowOptions;
-    this.surface = surface;
-    this.popupSurface = popupSurface;
     this.background = options.background;
     this.mobileZoom = options.mobileZoom;
     layout = this.zoomed(layout);
     this.layout = layout;
-    this.onState = onState;
     this.renderScale = renderScaleFor(layout);
     this.state = initialWebViewState(options.url);
     const size = this.contentSize(layout);
@@ -175,6 +191,8 @@ export class PageHost {
     if (this.clipboardRead) allowClipboardRead(this.window.webContents);
     onDownloadFor(this.window.webContents, (progress) => this.onDownload?.(progress));
     this.gatePermissions(this.window.webContents);
+    this.dialogs.watch(this.window.webContents);
+    this.window.webContents.on("will-prevent-unload", this.onUnloadBlocked);
     this.input = new PageInput({
       contents: () => this.window.webContents,
       scale: () => this.layout.scale,
@@ -184,6 +202,7 @@ export class PageHost {
         return this.cdp(method, params);
       },
     });
+    this.input.holdUntil(untilFirstDocument(this.window.webContents));
     this.window.webContents.setFrameRate(frameRate());
     this.window.on("closed", this.onWindowClosed);
     this.window.webContents.on("did-start-navigation", (details) => {
@@ -200,6 +219,11 @@ export class PageHost {
     screen.on("display-metrics-changed", this.onDisplayChange);
     this.window.webContents.on("paint", (event, dirtyRect, image) => {
       const shmFrame = event.softwareFrame;
+      if (!this.surfaces) {
+        event.texture?.release();
+        shmFrame?.release();
+        return;
+      }
       const size = event.texture
         ? {
             width: event.texture.textureInfo.codedSize.width,
@@ -212,7 +236,7 @@ export class PageHost {
             }
           : image.getSize();
       const presented = presentPaint(
-        this.surface,
+        this.surfaces.page,
         event.texture,
         shmFrame,
         image,
@@ -232,11 +256,18 @@ export class PageHost {
     );
     this.window.webContents.on("did-stop-loading", () => this.updateNavigation(false));
     this.window.webContents.on("did-navigate", (_event, url) => {
+      this.unloadSettled();
+      this.input.holdUntil(untilRendered(this.window.webContents));
       if (urlHost(url) !== urlHost(this.state.url)) this.updateState({ favicon: null });
       this.updateNavigation(this.state.loading, url);
     });
     this.window.webContents.on("did-navigate-in-page", (_event, url, mainFrame) => {
-      if (mainFrame) this.updateNavigation(this.state.loading, url);
+      if (!mainFrame) return;
+      this.unloadSettled();
+      this.updateNavigation(this.state.loading, url);
+    });
+    this.window.webContents.on("did-fail-load", (_event, _code, _description, _url, mainFrame) => {
+      if (mainFrame) this.unloadSettled();
     });
     this.window.webContents.on("page-favicon-updated", (_event, favicons) => {
       void this.loadFavicon(favicons);
@@ -274,6 +305,7 @@ export class PageHost {
     if (emulation) {
       this.window.webContents.setUserAgent(emulation.userAgent);
       this.window.webContents.once("dom-ready", () => {
+        this.overridesReady = true;
         if (!this.stopped) void this.applyDeviceEmulation().catch(() => {});
       });
     }
@@ -286,7 +318,70 @@ export class PageHost {
       });
     }
     else void this.window.loadURL(options.url);
-    this.onState(this.state);
+  }
+
+  get closed(): boolean {
+    return this.stopped;
+  }
+
+  get currentState(): WebViewState {
+    return this.state;
+  }
+
+  show(surfaces: PageSurfaces) {
+    if (this.stopped) return;
+    this.surfaces = surfaces;
+    this.wholeSurfaceNext = true;
+    this.lastFrameSize = null;
+    for (const popup of this.popups) popup.setSurface(surfaces.popup);
+    void this.emulateScreen(null);
+    this.window.webContents.startPainting();
+    this.applyFrameRate();
+    this.window.webContents.invalidate();
+  }
+
+  /** The page keeps running without a view: it stops painting, but stays visible and focused. */
+  hide(screenSize: ScreenSize | null) {
+    if (this.stopped) return;
+    this.devtools?.close();
+    for (const popup of this.popups) popup.setSurface(null);
+    this.surfaces?.page.close();
+    this.surfaces = null;
+    this.window.webContents.stopPainting();
+    this.framePinned = false;
+    this.setTerminalVisible(true);
+    this.setVisible(true);
+    this.applyFrameRate();
+    void this.focusContent();
+    void this.emulateScreen(screenSize);
+  }
+
+  private async emulateScreen(size: ScreenSize | null) {
+    if (this.screenSize === size) return;
+    this.screenSize = size;
+    await this.attachCdp().catch(() => {});
+    if (this.stopped || this.screenSize !== size || !this.overridesReady) return;
+    await this.applyDeviceMetrics().catch(() => {});
+  }
+
+  private async applyDeviceMetrics() {
+    const mobile = currentDeviceEmulation() !== null;
+    if (!mobile && !this.screenSize) {
+      await this.cdp("Emulation.clearDeviceMetricsOverride");
+      return;
+    }
+    await this.cdp("Emulation.setDeviceMetricsOverride", {
+      width: 0,
+      height: 0,
+      deviceScaleFactor: 0,
+      mobile,
+      ...(this.screenSize ? { screenWidth: this.screenSize.width, screenHeight: this.screenSize.height } : {}),
+    });
+  }
+
+  startCapture(dir: string): SurfaceCapture {
+    if (!this.surfaces) throw new Error("this page has no view to record");
+    return this.surfaces.page.startCapture(dir);
   }
 
   get webContents(): Electron.WebContents {
@@ -318,7 +413,7 @@ export class PageHost {
     this.layout = layout;
     this.renderScale = renderScaleFor(layout);
     if (!sizeChanged) return;
-    if (!options?.keepFrame) this.surface.clear();
+    if (!options?.keepFrame) this.surfaces?.page.clear();
     const size = this.contentSize(layout);
     this.window.setContentSize(size.width, size.height, false);
   }
@@ -334,27 +429,97 @@ export class PageHost {
     const emulation = currentDeviceEmulation();
     if (emulation) await emulateMobile(contents, cdp, emulation);
     else await stopMobileEmulation(contents, cdp);
+    if (this.screenSize) await this.applyDeviceMetrics();
   }
 
   navigate(url: string) {
-    void this.window.webContents.loadURL(url);
+    this.unload({ kind: "navigate", url });
   }
 
   back() {
-    if (this.window.webContents.navigationHistory.canGoBack()) {
-      this.window.webContents.navigationHistory.goBack();
-    }
+    if (this.window.webContents.navigationHistory.canGoBack()) this.unload({ kind: "back" });
   }
 
   forward() {
-    if (this.window.webContents.navigationHistory.canGoForward()) {
-      this.window.webContents.navigationHistory.goForward();
-    }
+    if (this.window.webContents.navigationHistory.canGoForward()) this.unload({ kind: "forward" });
   }
 
   reload() {
     if (this.state.loading) this.window.webContents.stop();
-    else this.window.webContents.reload();
+    else this.unload({ kind: "reload" });
+  }
+
+  requestClose(): Promise<boolean> {
+    if (this.stopped) return Promise.resolve(true);
+    this.closeRequest ??= new Promise<boolean>((resolve) => {
+      this.resolveClose = resolve;
+      this.unload({ kind: "close" });
+    });
+    return this.closeRequest;
+  }
+
+  private unload(action: UnloadAction) {
+    this.dialogs.dismiss();
+    this.unloadAction = action;
+    this.perform(action);
+  }
+
+  private perform(action: UnloadAction) {
+    const contents = this.window.webContents;
+    switch (action.kind) {
+      case "navigate":
+        contents.loadURL(action.url).catch(() => {});
+        return;
+      case "back":
+        contents.navigationHistory.goBack();
+        return;
+      case "forward":
+        contents.navigationHistory.goForward();
+        return;
+      case "reload":
+        contents.reload();
+        return;
+      case "close":
+        this.window.close();
+        return;
+    }
+  }
+
+  private readonly onUnloadBlocked = (event: Electron.Event) => {
+    const action = this.unloadAction;
+    this.unloadAction = null;
+    if (this.leaving || !action || !this.onDialog) {
+      this.leaving = false;
+      event.preventDefault();
+      return;
+    }
+    const contents = this.window.webContents;
+    void this.dialogs
+      .ask(contents, {
+        type: "beforeunload",
+        message: "",
+        defaultText: "",
+        origin: urlOrigin(contents.getURL()),
+        reload: action.kind === "reload",
+      })
+      .then((answer) => {
+        if (action.kind === "close") return this.settleClose(answer.accepted);
+        if (!answer.accepted || this.stopped) return;
+        this.leaving = true;
+        this.perform(action);
+      });
+  };
+
+  private unloadSettled() {
+    this.unloadAction = null;
+    this.leaving = false;
+  }
+
+  private settleClose(closed: boolean) {
+    if (closed) return this.stop();
+    this.resolveClose?.(false);
+    this.resolveClose = null;
+    this.closeRequest = null;
   }
 
   zoom(direction: ZoomDirection): number {
@@ -369,16 +534,27 @@ export class PageHost {
     return factor;
   }
 
-  async attachCdp(): Promise<void> {
-    if (this.cdpAttached) return;
+  attachCdp(): Promise<void> {
+    this.cdpReady ??= this.attachDebugger().catch((error: unknown) => {
+      this.cdpReady = null;
+      throw error;
+    });
+    return this.cdpReady;
+  }
+
+  private async attachDebugger(): Promise<void> {
+    if (!this.cdpAttached) this.listenToDebugger();
+    await this.cdp("Runtime.enable");
+    await this.cdp("Page.enable");
+    await this.emulateColorScheme();
+  }
+
+  private listenToDebugger() {
     this.window.webContents.debugger.attach("1.3");
     this.cdpAttached = true;
     this.window.webContents.debugger.on("message", (_event, method, params) => {
       this.cdpEventHandlers.get(method)?.(params);
     });
-    await this.cdp("Runtime.enable");
-    await this.cdp("Page.enable");
-    await this.emulateColorScheme();
   }
 
   async setBackground(background: string): Promise<void> {
@@ -406,7 +582,16 @@ export class PageHost {
   }
 
   private applyFrameRate() {
-    this.window.webContents.setFrameRate(this.visible || this.framePinned ? frameRate() : 4);
+    const seen = this.visible && this.terminalVisible;
+    this.window.webContents.setFrameRate(seen || this.framePinned ? frameRate() : 4);
+  }
+
+  setTerminalVisible(visible: boolean) {
+    if (this.stopped || this.terminalVisible === visible) return;
+    this.terminalVisible = visible;
+    this.applyFrameRate();
+    for (const popup of this.popups) popup.setTerminalVisible(visible);
+    this.devtools?.setTerminalVisible(visible);
   }
 
   pinFrameRate(pinned: boolean) {
@@ -468,6 +653,7 @@ export class PageHost {
       },
     );
     devtools.onCursorChange = () => this.onCursorChange?.(devtools.cursorShape);
+    devtools.setTerminalVisible(this.terminalVisible);
     devtools.setVisible(this.visible);
     this.devtools = devtools;
     this.onDevtoolsChange?.();
@@ -500,7 +686,7 @@ export class PageHost {
   }
 
   blurContent() {
-    if (!this.contentFocused) return;
+    if (!this.contentFocused || this.stopped) return;
     this.input.releaseKeys();
     this.window.blurWebView();
     this.contentFocused = false;
@@ -546,8 +732,8 @@ export class PageHost {
     this.input.paste(text);
   }
 
-  pasteImage(image: PastedImage) {
-    this.input.pasteImage(image);
+  pasteEvent(event: PasteEvent) {
+    this.input.pasteEvent(event);
   }
 
   setFrameEditable(frame: string, editable: boolean) {
@@ -564,6 +750,7 @@ export class PageHost {
   }
 
   setActive(active: boolean) {
+    if (this.stopped) return;
     if (active) {
       if (this.devtoolsFocusLost && this.devtools) this.focusDevtools();
       else this.focusContent();
@@ -583,6 +770,9 @@ export class PageHost {
   }
 
   private teardown() {
+    this.dialogs.dismiss();
+    this.resolveClose?.(true);
+    this.resolveClose = null;
     for (const popup of [...this.popups]) popup.close();
     this.devtools?.close();
     this.stopWatchingFrameRate?.();
@@ -590,7 +780,7 @@ export class PageHost {
     screen.off("display-added", this.onDisplayChange);
     screen.off("display-removed", this.onDisplayChange);
     screen.off("display-metrics-changed", this.onDisplayChange);
-    this.surface.close();
+    this.surfaces?.page.close();
   }
 
   private readonly onWindowClosed = () => {
@@ -626,19 +816,21 @@ export class PageHost {
     if (file && seq === this.faviconSeq && !this.stopped) this.updateState({ favicon: file });
   }
 
-  private updateNavigation(loading: boolean, url = this.window.webContents.getURL()) {
+  private updateNavigation(loading: boolean, url?: string) {
+    if (this.stopped) return;
+    const contents = this.window.webContents;
     this.updateState({
-      url,
+      url: url ?? contents.getURL(),
       loading,
-      canGoBack: this.window.webContents.navigationHistory.canGoBack(),
-      canGoForward: this.window.webContents.navigationHistory.canGoForward(),
-      zoom: this.window.webContents.getZoomFactor(),
+      canGoBack: contents.navigationHistory.canGoBack(),
+      canGoForward: contents.navigationHistory.canGoForward(),
+      zoom: contents.getZoomFactor(),
     });
   }
 
   private updateState(update: Partial<WebViewState>) {
     this.state = { ...this.state, ...update };
-    this.onState(this.state);
+    this.onState?.(this.state);
   }
 
   private quitLink(url: string): boolean {
@@ -684,12 +876,13 @@ export class PageHost {
   private adoptPopup(child: Electron.BrowserWindow) {
     if (this.clipboardRead) allowClipboardRead(child.webContents);
     this.gatePermissions(child.webContents);
+    this.dialogs.watch(child.webContents);
     const size = this.pendingPopupSize ?? { width: 480, height: 360 };
     this.pendingPopupSize = null;
     child.webContents.on("did-create-window", (grandchild) => this.adoptPopup(grandchild));
     const popup = new PopupWindow(
       child,
-      this.popupSurface,
+      this.surfaces?.popup ?? null,
       size,
       this.renderScale,
       () => this.layout.scale,
@@ -704,6 +897,7 @@ export class PageHost {
       },
       (details) => this.handleWindowOpen(details, child.webContents),
     );
+    popup.setTerminalVisible(this.terminalVisible);
     popup.onCursorChange = () => {
       if (this.popup === popup) this.onCursorChange?.(popup.cursorShape);
     };
@@ -742,6 +936,11 @@ export function pageScaleFor(terminal: { width: number; height: number }, scale:
   return scale * Math.min(3, Math.max(1, width / MOBILE_CSS_WIDTH));
 }
 
+/** The same for a page that opens before any terminal shows it: a phone's usual scale. */
+export function pageScaleWithoutView(scale: number) {
+  return currentDeviceEmulation() ? Math.max(scale, PHONE_SCALE) : scale;
+}
+
 function renderScaleFor(layout: SurfaceLayout) {
   const explicit = Number(process.env.PIXEL_RENDER_SCALE);
   if (Number.isFinite(explicit) && explicit > 0) {
@@ -751,6 +950,14 @@ function renderScaleFor(layout: SurfaceLayout) {
   if (!Number.isFinite(maxPixels) || maxPixels <= 0) return layout.scale;
   const cssPixels = layout.width * layout.height / (layout.scale * layout.scale);
   return Math.max(0.5, Math.min(layout.scale, Math.sqrt(maxPixels / cssPixels)));
+}
+
+function urlOrigin(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
 }
 
 function urlHost(url: string): string {

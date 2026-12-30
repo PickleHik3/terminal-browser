@@ -10,13 +10,14 @@ pub mod native;
 mod patch_file;
 mod payload;
 mod present;
+mod screen_model;
 mod shm_pool;
 #[cfg(test)]
 mod transport_tests;
 mod wrapper;
 
 pub use herdr::HerdrTarget;
-pub use present::waits_for_attributes;
+pub use present::{find_device_attributes, waits_for_attributes};
 pub use kitty::kitty_transmit;
 pub use wrapper::Wrapper;
 
@@ -29,7 +30,6 @@ pub trait Tty {
     fn read_reply(
         &mut self,
         timeout_ms: u64,
-        keep_input: bool,
         find: &mut dyn FnMut(&[u8]) -> Option<std::ops::Range<usize>>,
     ) -> io::Result<bool>;
     fn host_send(&mut self, message: serde_json::Value) -> io::Result<()>;
@@ -117,6 +117,7 @@ pub struct Kitty {
     terminal_id: u64,
     native: native::NativeInput,
     payload_bytes: usize,
+    screen_model: Option<Box<screen_model::ScreenModel>>,
     image_rate_override: Option<f32>,
     forced_image_rate: Option<ForcedImageRate>,
 }
@@ -124,11 +125,10 @@ pub struct Kitty {
 fn ask<T>(
     tty: &mut dyn Tty,
     timeout_ms: u64,
-    keep_input: bool,
     parse: impl Fn(&[u8]) -> Option<(T, std::ops::Range<usize>)>,
 ) -> io::Result<Option<T>> {
     let mut found = None;
-    tty.read_reply(timeout_ms, keep_input, &mut |buf| {
+    tty.read_reply(timeout_ms, &mut |buf| {
         let (value, range) = parse(buf)?;
         found = Some(value);
         Some(range)
@@ -180,7 +180,16 @@ impl Kitty {
                 kitty.choose_pacing(env);
             }
         }
+        kitty.describe_setup();
         Ok(kitty)
+    }
+
+    fn describe_setup(&self) {
+        let named = |value: &dyn std::fmt::Debug| format!("{value:?}").to_lowercase();
+        pixel_core::profiler::describe("frames.transport", named(&self.transport));
+        pixel_core::profiler::describe("frames.present", named(&self.present));
+        pixel_core::profiler::describe("frames.hosted", self.hosted.to_string());
+        pixel_core::profiler::describe("terminal.identity", format!("{:?}", self.identity));
     }
 
     fn blank(io: Output, wrapper: Wrapper, herdr_target: Option<HerdrTarget>) -> Self {
@@ -223,6 +232,7 @@ impl Kitty {
             terminal_id: NEXT_TERMINAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             native: native::NativeInput::default(),
             payload_bytes: 0,
+            screen_model: pixel_core::verify::enabled().then(Default::default),
             image_rate_override: None,
             forced_image_rate: None,
         }
@@ -253,6 +263,14 @@ impl Kitty {
 
     pub fn native(&mut self) -> &mut native::NativeInput {
         &mut self.native
+    }
+
+    pub fn native_wake_due(&self) -> Option<std::time::Instant> {
+        self.native.wake_due()
+    }
+
+    pub fn terminal(&self) -> &'static str {
+        self.identity.name()
     }
 
     pub fn pointer_shape<'a>(&self, shape: &'a str) -> &'a str {
@@ -346,6 +364,7 @@ impl Kitty {
         self.transport_retry = match self.probe_frames(tty)? {
             FrameProbe::Accepted(transport) => {
                 self.transport = transport;
+                self.describe_setup();
                 TransportRetry::Settled
             }
             FrameProbe::Unanswered if !client_present => {
@@ -356,19 +375,27 @@ impl Kitty {
         Ok(())
     }
 
-    fn ask_medium(&mut self, tty: &mut dyn Tty, query: &[u8], needle: &[u8]) -> io::Result<Option<bool>> {
-        self.io.out().write_all(query)?;
+    fn ask_medium(
+        &mut self,
+        tty: &mut dyn Tty,
+        id: u32,
+        name: &str,
+        medium: crate::kitty::Medium,
+        reply_prefix: &[u8],
+    ) -> io::Result<Option<bool>> {
+        self.io
+            .out()
+            .write_all(&crate::kitty::kitty_query_medium(id, name, medium, 1, 1, self.wrapper))?;
         if !self.launcher || tty.ignores_attributes() {
             self.io.out().flush()?;
-            let wait = if self.relayed_replies { RELAYED_PROBE_TIMEOUT_MS } else { FRAME_PROBE_TIMEOUT_MS };
-            return ask(tty, wait, true, |buf| parse_probe_reply(buf, needle));
+            return ask(tty, self.frame_probe_ms(), |buf| parse_probe_reply(buf, reply_prefix));
         }
         self.io.out().write_all(present::DEVICE_ATTRIBUTES_QUERY)?;
         self.io.out().flush()?;
         let asked = Instant::now();
         let mut answer = None;
-        let attributes_came = tty.read_reply(present::ATTRIBUTES_TIMEOUT_MS, true, &mut |buf| {
-            let reply = parse_probe_reply(buf, needle);
+        let attributes_came = tty.read_reply(present::ATTRIBUTES_TIMEOUT_MS, &mut |buf| {
+            let reply = parse_probe_reply(buf, reply_prefix);
             answer = reply.as_ref().map(|(ok, _)| *ok);
             let attributes = present::find_device_attributes(buf)?;
             Some(match reply {
@@ -385,7 +412,11 @@ impl Kitty {
         // The launcher answers in order, so it is a multiplexer that dropped the graphics query, or
         // answered the attributes itself and has yet to pass the other answer on.
         let left = Duration::from_millis(FRAME_PROBE_TIMEOUT_MS).saturating_sub(asked.elapsed());
-        ask(tty, left.as_millis() as u64, true, |buf| parse_probe_reply(buf, needle))
+        ask(tty, left.as_millis() as u64, |buf| parse_probe_reply(buf, reply_prefix))
+    }
+
+    fn frame_probe_ms(&self) -> u64 {
+        if self.relayed_replies { RELAYED_PROBE_TIMEOUT_MS } else { FRAME_PROBE_TIMEOUT_MS }
     }
 
     fn probe_frame_file(&mut self, tty: &mut dyn Tty) -> io::Result<Option<bool>> {
@@ -394,17 +425,9 @@ impl Kitty {
             return Ok(Some(false));
         }
         let name = path.to_string_lossy().into_owned();
-        let query = crate::kitty::kitty_query_medium(
-            FILE_PROBE_ID,
-            &name,
-            crate::kitty::Medium::File,
-            1,
-            1,
-            self.wrapper,
-        );
-        let reply = self.ask_medium(tty, &query, b"Gi=300;")?;
+        let reply = self.ask_medium(tty, FILE_PROBE_ID, &name, crate::kitty::Medium::File, b"Gi=300;");
         let _ = std::fs::remove_file(&path);
-        Ok(reply)
+        reply
     }
 
     fn probe_shared_memory(&mut self, tty: &mut dyn Tty) -> io::Result<Option<bool>> {
@@ -412,17 +435,9 @@ impl Kitty {
         if write_shm(&name, &[0, 0, 0, 255]).is_err() {
             return Ok(Some(false));
         }
-        let query = crate::kitty::kitty_query_medium(
-            SHM_PROBE_ID,
-            &name,
-            crate::kitty::Medium::Shared,
-            1,
-            1,
-            self.wrapper,
-        );
-        let reply = self.ask_medium(tty, &query, b"Gi=299;")?;
+        let reply = self.ask_medium(tty, SHM_PROBE_ID, &name, crate::kitty::Medium::Shared, b"Gi=299;");
         unlink_shm(&name);
-        Ok(reply)
+        reply
     }
 
 
@@ -452,7 +467,16 @@ impl Kitty {
         self.frame_seq += 1;
         let file = &mut self.frame_files[index];
         file.write(data);
-        Ok(file.path.to_string_lossy().into_owned())
+        let name = file.path.to_string_lossy().into_owned();
+        if let Some(model) = self.watched_screen() {
+            model.remember_payload(&name, data);
+        }
+        Ok(name)
+    }
+
+    fn watched_screen(&mut self) -> Option<&mut screen_model::ScreenModel> {
+        let patched = self.present == Presenter::Patched && !self.hosted;
+        self.screen_model.as_deref_mut().filter(|_| patched)
     }
 
     fn connect_herdr(&mut self) {
@@ -590,6 +614,12 @@ impl Kitty {
             Presenter::Animation => self.draw_animation(frame, &mut out),
         };
         self.write_synchronized(&out)?;
+        if self.present == Presenter::Patched && !self.patches.holds_a_frame() && let Some(model) = &self.screen_model {
+            match model.mismatch(canvas, frame.premultiplied) {
+                Some(wrong) => pixel_core::verify::report(&format!("screen MISMATCH {wrong}"), false),
+                None => pixel_core::verify::report("screen ok", true),
+            }
+        }
         if frame_log_enabled() {
             let count = |needle: &[u8]| out.windows(needle.len()).filter(|w| *w == needle).count();
             frame_log(format_args!(
@@ -850,10 +880,7 @@ fn frame_image_id(relayed: bool) -> u32 {
     if !relayed {
         return 1;
     }
-    match std::process::id() & 0xff_ffff {
-        0 | SHM_PROBE_ID => SHM_PROBE_ID + 1,
-        id => id,
-    }
+    crate::kitty::placeholder_image_id(std::process::id())
 }
 
 

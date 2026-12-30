@@ -3,7 +3,8 @@ import path from "node:path";
 import { ClipboardItem, clipboard, nativeImage } from "electron";
 import type { NativeImage, Rectangle, WebContents } from "electron";
 import type { WebViewHandle } from "@zenbu-labs/pixel";
-import { stampedName, tempRoot } from "../record/paths";
+import { tempRoot } from "shared";
+import { stampedName } from "../record/paths";
 import type { GrabRegion } from "./grab";
 import type { Screenshot } from "./target";
 

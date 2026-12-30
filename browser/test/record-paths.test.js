@@ -4,7 +4,8 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 
-const { newRecordingDir, tempRoot } = require("../dist/record/paths.js");
+const { tempRoot } = require("shared");
+const { newRecordingDir } = require("../dist/record/paths.js");
 
 test("recordings go to /tmp, or to the user's own folder when /tmp is closed to it", (t) => {
   t.mock.method(fs, "accessSync", () => {});

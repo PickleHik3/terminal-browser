@@ -22,16 +22,44 @@ Options:
                         proxy the result back to the local terminal-browser instance
   --allow-clipboard-read
                         Lets websites read from clipboard.
-  --transparent         [placeholder copy: Let the terminal show through pages that do not paint
-                        a background. Persist it with terminal-browser config set window.transparent on]
-  --no-merge            Do not open the terminal-browser instance as a tab in a neighbor terminal-browser
-
+  --transparent         Draw websites with no background colors as transparent pixels
+  --headless            Run the browser without displaying its content to the terminal.
+                        Automatically closes after 30 minutes of inactivity
+  --viewport <w>x<h>    The page size of a --headless browser, in CSS pixels (default 1440x900,
+                        or 412x915 when sites open in their mobile version)
 
 Examples:
   terminal-browser open localhost:3000
   terminal-browser open ./report.html --split right
   terminal-browser open github.com/zenbu-labs --split down --size 0.4
   terminal-browser open --ssh dev@build-box localhost:8080
+  terminal-browser --headless localhost:3000
+`,
+  },
+  attach: {
+    summary: "Show a headless browser in a terminal pane",
+    usage: "terminal-browser attach [id] [options]",
+    body: `
+Start displaying a headless browser instance in this terminal pane. If closed,
+the browser instance will continue running in the background headlessly
+
+Options:
+  --split <direction>   Show it in a new pane: right, left, down, up
+  --size <fraction>     How much of the space the split takes (0.2 to 0.95)
+
+Examples:
+  terminal-browser attach
+  terminal-browser attach 90107-1 --split right
+`,
+  },
+  close: {
+    summary: "Close a browser instance",
+    usage: "terminal-browser close <id>",
+    body: `
+Close a browser instance
+
+Examples:
+  terminal-browser close 90107-1
 `,
   },
   ls: {
@@ -72,11 +100,11 @@ browser open in the current terminal tab, it will open a tab in that browser.
 If there are no browsers, a new browser will be opened with the specified tab
 as the initial (if ran from a shell without a TTY, it will open in a split to
 the right). If there are multiple browsers, new-tab will error and a
---browser <key> is a required argument (<key> can be found by running
+--browser <id> is a required argument (<id> can be found by running
 terminal-browser ls)
 
 Options:
-  --browser <key>     A browser key from terminal-browser ls
+  --browser <id>      A browser id from terminal-browser ls
 
 Examples:
   terminal-browser new-tab github.com
@@ -84,46 +112,23 @@ Examples:
 `,
   },
   "clear-browsing-data": {
-    summary: "Clear cookies, site data and cache, like a browser's Clear browsing data",
+    summary: "Clear recent sites, cookies, site data and cache, like a browser's Clear browsing data",
     usage: "terminal-browser clear-browsing-data [options]",
     body: `
-Clears cookies and site data, and cached images and files, for every site in
-every terminal-browser window, signing you out. Asks first when run in a
+Clears recently visited sites, cookies and site data, and cached images and
+files, for every site in every terminal-browser window, signing you out. Asks first when run in a
 terminal; otherwise needs --yes. Reload open pages to see the change.
 
 Options:
   -y, --yes           Clear without asking
+  --history           Only clear recently visited sites
   --cookies           Only clear cookies and site data
   --cache             Only clear cached images and files
-  --browser <key>     A browser key from terminal-browser ls
+  --browser <id>      A browser id from terminal-browser ls
 
 Examples:
   terminal-browser clear-browsing-data
   terminal-browser clear-browsing-data --yes --cookies
-`,
-  },
-  apps: {
-    summary: "Lists registered terminal-browser apps",
-    usage: "terminal-browser apps [--json]",
-    body: `
-Lists the id, name, and binary path of registered terminal-browser apps. Apps can be registered
-using terminal-browser register-app. If an app is registered it can be opened through the terminal-browser
-new tab command palette after searching for its name.
-`,
-  },
-  "register-app": {
-    summary: "Register a terminal-browser application",
-    usage: "terminal-browser register-app --name <name> --bin <path> [--id <id>] [--args \"…\"]",
-    body: `
-Registers metadata for a terminal-browser application to ~/.local/share/terminal-browser-interop/apps/<id>.json. This enables functionality
-when a user is using terminal-browser, and lets other applications discover terminal-browser apps.
-`,
-  },
-  "unregister-app": {
-    summary: "Unregister a terminal-browser application",
-    usage: "terminal-browser unregister-app <id>",
-    body: `
-Remove application metadata from ~/.local/share/terminal-browser-interop/apps/<id>.json.
 `,
   },
   shutdown: {
@@ -189,7 +194,7 @@ Everything after -- is an agent-browser command. With no selectors it targets
 the browser in this terminal tab and that browser's active tab.
 
 Selectors:
-  --browser <key>     A browser key from terminal-browser ls
+  --browser <id>      A browser id from terminal-browser ls
   --tab <id>          A tab id from terminal-browser ls
   --target <id>       A CDP target id
   --follow            Bring the tab to the front before running the command

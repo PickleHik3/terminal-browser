@@ -141,17 +141,11 @@ impl Engine {
     pub(super) fn handle_key(&mut self, key: KeyEvent, out: &mut Vec<EngineEvent>) -> io::Result<()> {
         crate::profiler::mark("key", self.active_view as u32, || key_label(&key));
         if self.key_passthrough {
-            out.push(EngineEvent::Key {
-                view: self.active_view,
-                event: key,
-            });
+            self.forward_key(self.active_view, key, out);
             return Ok(());
         }
         if key.kind == KeyKind::Release {
-            out.push(EngineEvent::Key {
-                view: self.active_view,
-                event: key,
-            });
+            self.forward_key(self.active_view, key, out);
             return Ok(());
         }
         if key.key == crate::input::Key::Escape {
@@ -164,11 +158,7 @@ impl Engine {
                 return Ok(());
             }
         }
-        if self.key_capture.iter().any(|name| capture_matches(name, &key)) {
-            out.push(EngineEvent::Key {
-                view: self.active_view,
-                event: key,
-            });
+        if self.dispatch_node_key(&key, out) {
             return Ok(());
         }
         let focused = self.live_focus().and_then(|(view, id)| {
@@ -205,10 +195,7 @@ impl Engine {
 
                 if reply == InputReply::None {
                     if !self.handle_doc_key(&key)? {
-                        out.push(EngineEvent::Key {
-                            view: self.active_view,
-                            event: key,
-                        });
+                        self.forward_key(self.active_view, key, out);
                     }
                 } else {
                     self.clear_doc_selections(None);
@@ -217,14 +204,32 @@ impl Engine {
             }
             None => {
                 if !self.handle_doc_key(&key)? {
-                    out.push(EngineEvent::Key {
-                        view: self.active_view,
-                        event: key,
-                    });
+                    self.forward_key(self.active_view, key, out);
                 }
             }
         }
         Ok(())
+    }
+
+    fn dispatch_node_key(&mut self, key: &KeyEvent, out: &mut Vec<EngineEvent>) -> bool {
+        match self.defaults.replaying() {
+            Some(prevented) => return prevented,
+            None => {}
+        }
+        let Some((view, focus)) = self.live_focus() else {
+            return false;
+        };
+        let tree = &self.comp.views[view].tree;
+        let path = tree.path_where(&tree.ancestry(focus), |n| n.key_events);
+        if path.is_empty() {
+            return false;
+        }
+        let cancel = !tree
+            .path_where(&path, |n| n.key_cancel && (n.cancel_keys.is_empty() || n.cancel_keys.iter().any(|name| capture_matches(name, key))))
+            .is_empty();
+        let token = cancel.then(|| self.hold_default(crate::backend::Event::Key(key.clone())));
+        out.push(EngineEvent::NodeKey { view, path, event: key.clone(), token });
+        token.is_some()
     }
 }
 

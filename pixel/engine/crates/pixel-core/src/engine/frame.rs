@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use super::{Engine, HighlightArea};
 use crate::logging;
-use crate::scene::{Damage, Frame, Op, ViewFrame};
+use crate::scene::{Damage, Frame, Op, Shift, ViewFrame};
 use crate::surfaces::Rect;
 
 const PAINT_INTERVAL_WITH_INPUT_PENDING: Duration = Duration::from_millis(16);
@@ -14,6 +14,8 @@ const PRESENT_MARGIN: Duration = Duration::from_millis(1);
 const PRESENT_RELAX_PER_FRAME: Duration = Duration::from_micros(50);
 const RECENT_FRAMES: usize = 120;
 pub(super) const DEFAULT_MAX_FPS: f32 = 0.0;
+
+const IMAGE_CHECK_INTERVAL: Duration = Duration::from_millis(16);
 
 impl Engine {
     pub fn set_max_fps(&mut self, fps: f32) {
@@ -55,7 +57,18 @@ impl Engine {
         };
         let wait = transfer(self.last_frame_bytes, self.backend.byte_rate_limit())
             .max(transfer(self.backend.last_image_bytes(), self.backend.image_rate_limit()));
-        next_frame_at(self.frame_slot, self.frame_interval(), self.last_frame, wait).max(self.backend.frame_hold())
+        next_frame_at(self.frame_slot, self.frame_interval(), self.last_frame, wait)
+            .max(self.paint_held_until)
+            .max(self.change_ack.deadline())
+            .max(self.backend.frame_hold())
+    }
+
+    pub fn hold_paint(&mut self, limit: Duration) {
+        self.paint_held_until = Some(Instant::now() + limit);
+    }
+
+    pub fn release_paint(&mut self) {
+        self.paint_held_until = None;
     }
 
     pub fn since_input(&self) -> Duration {
@@ -63,7 +76,18 @@ impl Engine {
     }
 
     pub fn idle(&self) -> bool {
-        !self.frame_deferred && !self.draws_something()
+        !self.host_visible || (!self.frame_deferred && !self.draws_something())
+    }
+
+    pub fn shown(&mut self) {
+        if self.reveal_hold.take().is_some() {
+            self.comp.dirty = true;
+        }
+    }
+
+    pub(super) fn next_image_check(&self) -> Option<Instant> {
+        let checking = self.host_visible && self.comp.active_views().iter().any(|&i| self.comp.views[i].tree.checking_images());
+        (checking && !self.draws_something()).then(|| Instant::now() + IMAGE_CHECK_INTERVAL)
     }
 
     pub(super) fn draws_something(&self) -> bool {
@@ -71,12 +95,30 @@ impl Engine {
             || self.backend.pending_present()
             || self.comp.active_views().iter().any(|&i| {
                 let view = &self.comp.views[i];
-                view.tree.dirty() || !view.damage_parts.is_empty() || view.scene_size != view.size
+                view.tree.dirty() || !view.damage_parts.is_empty() || view.shader_pass || view.scene_size != view.size
             })
     }
 
     pub(super) fn frame(&mut self) -> io::Result<()> {
         self.apply_scroll_requests();
+        self.tick_shaders();
+        if !self.host_visible {
+            return self.keep_presenter_tidy_while_hidden();
+        }
+        if let Some(until) = self.reveal_hold {
+            if Instant::now() < until {
+                return Ok(());
+            }
+            self.reveal_hold = None;
+        }
+        if !self.draws_something() {
+            for i in self.comp.active_views() {
+                let tree = &mut self.comp.views[i].tree;
+                if tree.checking_images() {
+                    tree.refresh_changed_images();
+                }
+            }
+        }
         let now = Instant::now();
         if let Some(due) = self.next_frame_at()
             && now < due
@@ -91,6 +133,7 @@ impl Engine {
             self.frame_deferred = false;
         }
         self.frame_due = None;
+        self.sync_hover();
         self.backend.before_frame()?;
         if !self.draws_something() {
             self.backend.idle()?;
@@ -100,13 +143,8 @@ impl Engine {
             .iter()
             .filter_map(|&i| {
                 let view = &self.comp.views[i];
-                if view.tree.dirty() || view.scene_size != view.size {
-                    Some((i, true))
-                } else if view.damage_parts.is_empty() {
-                    None
-                } else {
-                    Some((i, false))
-                }
+                let resized = view.scene_size != view.size;
+                (resized || view.tree.dirty() || !view.damage_parts.is_empty() || view.shader_pass).then_some((i, resized))
             })
             .collect();
         if self.backend.pending_present() {
@@ -122,49 +160,72 @@ impl Engine {
             let interval = self.frame_interval();
             let slot = slot_for(self.frame_slot, interval, start);
             self.backend.schedule_present((!interval.is_zero()).then(|| slot + self.present_after));
-            let mut damage: Vec<(usize, bool, Vec<Rect>)> = Vec::new();
-            for (i, whole) in work {
+            let mut damage: Vec<(usize, Option<Vec<Rect>>, Option<Shift>)> = Vec::new();
+            for (i, resized) in work {
                 let size = self.comp.views[i].size;
                 if size.0 == 0 || size.1 == 0 {
                     continue;
                 }
                 crate::profiler::set_view(i as u32);
-                let cursor = self
-                    .cursor
-                    .filter(|&(x, _)| self.comp.view_at(x) == i)
-                    .map(|c| self.comp.to_local(i, c));
                 let fonts = &mut self.fonts;
                 let base_px = self.base_px;
                 let view = &mut self.comp.views[i];
                 let mut parts = std::mem::take(&mut view.damage_parts);
-                let mut surface_parts = Vec::new();
-                if whole {
-                    surface_parts = std::mem::take(&mut parts);
-                    surface_parts.retain(|r| !r.is_empty());
-                }
+                let shader_pass = std::mem::take(&mut view.shader_pass);
                 view.tree.flush_layout(fonts, base_px);
+                view.tree.start_image_sweep();
+                if view.tree.refresh_changed_images() {
+                    view.tree.flush_layout(fonts, base_px);
+                }
                 for surface in view.tree.take_changed_surfaces() {
                     for (abs, visible) in view.tree.surface_rects(surface) {
                         let whole_node = Rect::sized(abs.w.max(0.0) as u32, abs.h.max(0.0) as u32);
-                        let rect = super::embed::offset(whole_node, abs, visible).clamped(size.0, size.1);
-                        if !rect.is_empty() {
-                            if whole { surface_parts.push(rect) } else { parts.push(rect) }
-                        }
+                        parts.push(super::embed::offset(whole_node, abs, visible));
                     }
                 }
-                if whole {
-                    let mut scene = crate::record::record_scene(&view.tree, fonts, cursor);
-                    crate::profiler::span("scene.changes", || crate::record::mark_changes(&view.scene, &mut scene));
+                let mut everything = resized.then_some("resized");
+                let mut shift = None;
+                if resized || view.tree.dirty() {
+                    let crate::record::Recorded { scene, damage: changed, shift: moved } = crate::record::record_changes(&mut view.tree, fonts, &view.scene, resized);
+                    shift = moved.map(|mut shift| {
+                        shift.over = shift.over.into_iter().map(|r| r.clamped(size.0, size.1)).filter(|r| !r.is_empty()).collect();
+                        shift
+                    });
+                    if crate::verify::enabled() {
+                        let drift = crate::verify::drifted(&crate::record::record_scene(&view.tree, fonts).root, &scene.root);
+                        if let Some(drift) = drift {
+                            crate::verify::report(&format!("view {i} MISMATCH kept a stale recording of {drift}"), false);
+                        }
+                    }
                     view.scene = scene;
                     view.scene_size = size;
-                    view.tree.clear_paint_flag();
-                    damage.push((i, true, surface_parts));
-                } else {
-                    view.tree.clear_paint_flag();
-                    damage.push((i, false, parts));
+                    view.shaders = view.scene.root.has_shaders();
+                    view.scene.root.shader_runs(&mut |run| view.shaders_running |= !run.ended && run.program.0.is_animated());
+                    match changed {
+                        Some(changed) => parts.extend(changed.into_iter().map(|r| Rect::covering(r.outset(1.0)))),
+                        None => everything = everything.or(Some("everything was invalidated")),
+                    }
                 }
-                self.comp.dirty = true;
+                let parts: Vec<Rect> = parts.into_iter().map(|r| r.clamped(size.0, size.1)).filter(|r| !r.is_empty()).collect();
+                let parts = crate::surfaces::merge_damage(parts);
+                let area: u64 = parts.iter().map(|r| r.area()).sum();
+                crate::profiler::count("damage.px", || area);
+                if area * 10 > u64::from(size.0) * u64::from(size.1) * 9 {
+                    everything = everything.or(Some("the damage covers most of the view"));
+                }
+                if let Some(why) = everything {
+                    if crate::verify::enabled() {
+                        crate::verify::report(&format!("view {i} whole: {why} ({area}px in {} rects)", parts.len()), true);
+                    }
+                    damage.push((i, None, None));
+                } else if !parts.is_empty() || shader_pass {
+                    if let Some(shift) = &shift {
+                        crate::profiler::count("shift.px", || shift.rect.area());
+                    }
+                    damage.push((i, Some(parts), shift));
+                }
             }
+            self.comp.dirty |= !damage.is_empty();
             crate::profiler::set_view(0);
             if !self.comp.dirty {
                 return Ok(());
@@ -175,12 +236,12 @@ impl Engine {
                 .iter()
                 .map(|&i| {
                     let view = &self.comp.views[i];
-                    let damage = match damage.iter().find(|(v, _, _)| *v == i) {
-                        Some((_, true, surfaces)) => Damage::Whole { surfaces },
-                        Some((_, false, parts)) => Damage::Parts(parts),
-                        None => Damage::None,
+                    let (damage, shift) = match damage.iter().find(|(v, _, _)| *v == i) {
+                        Some((_, None, _)) => (Damage::Whole, None),
+                        Some((_, Some(parts), shift)) => (Damage::Parts(parts), shift.as_ref()),
+                        None => (Damage::None, None),
                     };
-                    ViewFrame { view: i, origin_x: view.origin_x, size: view.size, clear: view.clear_color, scene: &view.scene, damage }
+                    ViewFrame { view: i, origin_x: view.origin_x, size: view.size, clear: view.clear_color, scene: &view.scene, damage, shift }
                 })
                 .collect();
             let frame = Frame {
@@ -195,6 +256,13 @@ impl Engine {
             self.comp.dirty = false;
             self.finish_frame(start, slot, bytes, cpu)
         })
+    }
+
+    fn keep_presenter_tidy_while_hidden(&mut self) -> io::Result<()> {
+        self.frame_deferred = false;
+        self.frame_due = None;
+        self.backend.before_frame()?;
+        self.backend.idle()
     }
 
     fn finish_frame(&mut self, start: Instant, slot: Instant, bytes: usize, cpu: Option<(u64, u64)>) -> io::Result<()> {
@@ -239,6 +307,13 @@ impl Engine {
     fn note_frame_wanted(&self) {
         if let Some(now) = crate::profiler::now_ms() {
             crate::profiler::emit("frame.wanted", now, 0.0, None);
+        }
+    }
+
+    pub(super) fn sync_hover(&mut self) {
+        for i in self.comp.active_views() {
+            let hovered = self.hover.as_ref().filter(|(view, _)| *view == i).map(|(_, path)| path.clone()).unwrap_or_default();
+            self.comp.views[i].tree.set_hovered(hovered);
         }
     }
 
