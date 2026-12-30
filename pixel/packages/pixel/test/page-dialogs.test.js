@@ -24,6 +24,7 @@ function fakeContents(url = "https://example.com/page") {
   contents.id = nextId++;
   contents.getURL = () => url;
   contents.isDestroyed = () => false;
+  contents.debugger = new EventEmitter();
   contents.on("-run-dialog", () => assert.fail("electron's own dialog listener ran"));
   return contents;
 }
@@ -115,4 +116,22 @@ test("chromium cancelling the page's dialogs answers them and aborts the handler
   contents.emit("-cancel-dialogs", { resetState: false });
   assert.equal((await pending).success, false);
   assert.equal(signal.aborted, true);
+});
+
+test("a question answered over the debugger is over, one the page only guards with is not", async () => {
+  const aborted = [];
+  const dialogs = new PageDialogs(() => (request) => {
+    request.signal.addEventListener("abort", () => aborted.push(request.message));
+    return new Promise(() => {});
+  });
+  const [answered, other] = [fakeContents(), fakeContents()];
+  dialogs.watch(answered);
+  dialogs.watch(other);
+  const ask = (contents, messageText) =>
+    runDialog(contents, { frame: null, dialogType: "confirm", messageText, defaultPromptText: "" });
+  void ask(answered, "stay?");
+  void ask(other, "elsewhere?");
+  void dialogs.ask(answered, { type: "beforeunload", message: "leave?", defaultText: "", origin: "" });
+  answered.debugger.emit("message", {}, "Page.javascriptDialogClosed", { result: true, userInput: "" });
+  assert.deepEqual(aborted, ["stay?"]);
 });

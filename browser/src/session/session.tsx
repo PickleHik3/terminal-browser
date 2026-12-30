@@ -95,6 +95,8 @@ import type { ImportFailure, ImportSource } from "../import";
 import { BROWSING_DATA_KINDS, browsingSession, clearBrowsingData } from "./browsing-data";
 import type { BrowsingDataKind } from "./browsing-data";
 import { TabDialogs } from "./dialogs";
+import { heldBy } from "./held";
+import type { AskingPage } from "./held";
 import { PermissionPrompts } from "./permissions";
 import type { MediaDevice } from "./permissions";
 import { clampDevtoolsFraction, computeLayout, dividerFraction, recordBarHeight } from "./layout";
@@ -208,6 +210,12 @@ function bundledFontPath(): string {
   const found = bundledAsset(FONT_FILE);
   if (!found) throw new Error(`bundled font missing: ${FONT_FILE} (searched up from ${__dirname})`);
   return found;
+}
+
+const liveSessions = new Set<Session>();
+
+function processOf(tab: Tab): number | null {
+  return tabHandle(tab)?.webContents.getOSProcessId() || null;
 }
 
 interface NewTabState {
@@ -442,7 +450,6 @@ class Session {
         onPageMenu: (params) => this.openPageMenu(params),
         onTabOpened: (opener, url) => this.records.get(opener.id)?.linkOpened(url),
         tabSwitchAllowed: () => !this.activeRecord()?.reviewing,
-        dialogOpen: (id) => this.dialogs.has(id),
         onTabsChanged: () => {
           this.registry?.update();
           if (this.newTab?.openedWithoutTabs && this.tabs.count > 0) this.closeNewTabModal();
@@ -702,6 +709,32 @@ class Session {
     return this.dialogs.request(id, request);
   }
 
+  // A page runs on while its person is asked whether to leave it
+  private asking(): AskingPage[] {
+    return this.tabs.all().flatMap((tab) => {
+      const question = this.dialogs.view(tab.id);
+      if (!question || question.type === "beforeunload") return [];
+      const { type, message } = question;
+      return [{ browser: this.ctx.key, tab: tab.id, type, message, process: processOf(tab) }];
+    });
+  }
+
+  private async questionStopping(id: number): Promise<AskingPage | null> {
+    const own = this.asking().find((page) => page.tab === id);
+    if (own) return own;
+    const tab = this.tabs.get(id);
+    const handle = tabHandle(tab);
+    if (!tab || !handle) return null;
+    return heldBy(
+      {
+        process: processOf(tab),
+        loading: tab.state.loading,
+        answers: () => handle.cdp("Runtime.evaluate", { expression: "1" }),
+      },
+      [...liveSessions].flatMap((session) => session.asking()),
+    );
+  }
+
   private used() {
     if (!this.ctx.headless) return;
     if (this.idleTimer) clearTimeout(this.idleTimer);
@@ -709,6 +742,7 @@ class Session {
   }
 
   private register() {
+    liveSessions.add(this);
     this.registry = new Registry({
       key: this.ctx.key,
       tty: () => this.view.tty ?? (this.ctx.headless ? null : callerTty().path),
@@ -743,6 +777,12 @@ class Session {
         this.root ? { width: this.root.info.width, height: this.root.info.height } : this.headlessViewport(),
       tabs: () => this.tabs.registryView(),
       targets: () => this.tabs.targets(),
+      question: (id) => this.questionStopping(id),
+      answer: (id, accepted, text) => {
+        if (!this.dialogs.has(id)) return false;
+        this.dialogs.answer(id, accepted, text);
+        return true;
+      },
       clearBrowsingData: (kinds) => this.clearBrowsingData(kinds),
       used: () => this.used(),
       close: () => this.shutdown(),
@@ -839,6 +879,7 @@ class Session {
       else removeSession(this.resumeId);
     }
     this.shuttingDown = true;
+    liveSessions.delete(this);
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.releaseTunnel?.();
     for (const record of this.records.values()) record.dispose();

@@ -32,6 +32,8 @@ export interface ControlHost {
   agentRelease(): void;
   tabs(): unknown;
   targets(): Promise<unknown>;
+  question(id: number): Promise<unknown>;
+  answer(id: number, accepted: boolean, text?: string): boolean;
   viewport(): { width: number; height: number } | null;
   clearBrowsingData(kinds: BrowsingDataKind[]): Promise<void>;
   used(): void;
@@ -45,9 +47,11 @@ interface ControlRequest {
   cwd?: string;
   tab?: number;
   kinds?: unknown;
+  accepted?: boolean;
+  text?: string;
 }
 
-const READS = new Set(["state", "where", "targets"]);
+const READS = new Set(["state", "where", "targets", "question"]);
 
 export class Registry {
   private readonly host: ControlHost;
@@ -170,6 +174,17 @@ export class Registry {
         if (request.tab === undefined) throw new Error("close-tab needs a tab id");
         if (!this.host.closeTab(request.tab)) throw new Error(`no tab ${request.tab}`);
         return { ...this.record(), tabs: await this.host.targets() };
+      }
+      case "question": {
+        if (request.tab === undefined) throw new Error("question needs a tab id");
+        return this.host.question(request.tab);
+      }
+      case "answer": {
+        if (request.tab === undefined) throw new Error("answer needs a tab id");
+        if (!this.host.answer(request.tab, request.accepted === true, request.text)) {
+          throw new Error(`tab ${request.tab} is not asking anything`);
+        }
+        return this.record();
       }
       case "agent-touch": {
         if (request.tab === undefined) throw new Error("agent-touch needs a tab id");

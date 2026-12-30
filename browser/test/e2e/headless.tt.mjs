@@ -117,6 +117,21 @@ agentTest("questions nobody can see do not block a headless page", async ({ laun
   }
 });
 
+agentTest("a question that opened before the agent came can still be answered", async ({ launch }) => {
+  const box = sandbox();
+  try {
+    const { action, evaluate } = await openHeadless(launch, box, [page("asks.html")]);
+    await until(async () => (await only(box)).tabs[0].title === "asking", "the page to ask");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await expect(evaluate("1")).rejects.toThrow(/Resolve it with/);
+    expect(await action("dialog", "status")).toContain("stay?");
+    await action("dialog", "accept");
+    expect(await evaluate("document.title")).toBe("confirmed:true");
+  } finally {
+    await box.cleanup();
+  }
+});
+
 agentTest("attach shows the running page, and leaving it goes back to headless", async ({ launch }) => {
   const box = sandbox();
   try {

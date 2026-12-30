@@ -222,6 +222,61 @@ async function interceptTabLifecycle(
   return null;
 }
 
+interface Question {
+  browser: string;
+  tab: number;
+  type: string;
+  message: string;
+}
+
+function agentKnows(binary: string, browser: Browser, question: Question): boolean {
+  const session = sessionName(browser);
+  if (!fs.existsSync(path.join(SOCKETS_DIR, `${session}.sock`))) return false;
+  const status = runAgent(binary, ["--session", session, "dialog", "status", "--json"]);
+  if (status.status !== 0) return false;
+  const { data } = JSON.parse(status.stdout) as { data?: { hasDialog?: boolean; type?: string; message?: string } };
+  return data?.hasDialog === true && data.type === question.type && data.message === question.message;
+}
+
+// agent-browser can neither connect to a page that a question has stopped nor answer one that opened
+// before it came, so the browser answers those itself.
+async function handleQuestion(
+  binary: string,
+  { browser, tab }: { browser: Browser; tab: TabTarget },
+  args: string[],
+): Promise<number | null> {
+  const question = (await control(browser.socket, { cmd: "question", tab: tab.id })) as Question | null;
+  if (!question) return null;
+  const asked = question.message && `: "${question.message}"`;
+  if (question.browser !== recordKey(browser) || question.tab !== tab.id) {
+    const own = `terminal-browser action --browser ${question.browser} --tab ${question.tab} -- dialog`;
+    throw new Error(
+      `tab ${tab.id} of browser ${recordKey(browser)} is stopped until a question in tab ${question.tab} of browser ${question.browser} is answered${asked}\nanswer it with: ${own} accept\n            or: ${own} dismiss`,
+    );
+  }
+  const [command, response, text] = args.filter((arg) => !arg.startsWith("--"));
+  // agent-browser would try a screenshot, which a stopped page never gives.
+  if (command !== "screenshot" && agentKnows(binary, browser, question)) return null;
+
+  const print = (data: object, text: string) => {
+    const json = args.includes("--json");
+    process.stdout.write(`${json ? JSON.stringify({ success: true, data, error: null }) : text}\n`);
+    return 0;
+  };
+  if (command === "dialog" && (response === "accept" || response === "dismiss")) {
+    const accepted = response === "accept";
+    await control(browser.socket, { cmd: "answer", tab: tab.id, accepted, text });
+    return print({ handled: true, accepted }, "✓ Done");
+  }
+  if (command === "dialog" && response === "status") {
+    const { type, message } = question;
+    return print({ hasDialog: true, type, message }, `JavaScript ${type} dialog is open${asked}`);
+  }
+  throw new Error(
+    `A JavaScript ${question.type} dialog is blocking the page${asked}. Resolve it with \`dialog accept${question.type === "prompt" ? " <text>" : ""}\` or \`dialog dismiss\`, then retry.`,
+  );
+}
+
 function requireTab({ browser, tab }: Selection): TabTarget {
   if (!tab) throw new Error(`browser ${recordKey(browser)} has no tabs — open one with: terminal-browser action -- open <url>`);
   return tab;
@@ -259,6 +314,9 @@ export async function actionCommand(terminal: Terminal | null, options: ActionOp
   }
 
   const binary = agentBrowserPath();
+  const handled = await handleQuestion(binary, { browser, tab }, options.passthrough);
+  if (handled !== null) return handled;
+
   const session = sessionName(browser);
   const match = matchTab(agentTabs(binary, browser), tab);
   if (!match.active) {

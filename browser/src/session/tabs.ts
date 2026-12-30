@@ -26,7 +26,6 @@ export interface TabTarget {
   title: string;
   active: boolean;
   targetId: string | null;
-  timeOrigin?: number | null;
   agentControlled: boolean;
 }
 
@@ -38,7 +37,6 @@ export interface TabHost {
   onTabsChanged(): void;
   onTabOpened(opener: Tab, url: string): void;
   tabSwitchAllowed(): boolean;
-  dialogOpen(id: number): boolean;
   requestRender(): void;
 }
 
@@ -189,20 +187,6 @@ export class TabManager {
       tab.targetId = null;
     }
     if (tab.targetId) this.host.onTabsChanged();
-  }
-
-  private async fingerprint(tab: Tab): Promise<number | null> {
-    const handle = tabHandle(tab);
-    if (!handle) return null;
-    try {
-      const result = (await handle.cdp("Runtime.evaluate", {
-        expression: "performance.timeOrigin",
-        returnByValue: true,
-      })) as { result?: { value?: number } };
-      return typeof result.result?.value === "number" ? result.result.value : null;
-    } catch {
-      return null;
-    }
   }
 
   activate(id: number) {
@@ -356,7 +340,6 @@ export class TabManager {
           title: tab.state.title,
           active: tab.id === this.activeId,
           targetId: tab.targetId,
-          timeOrigin: this.host.dialogOpen(tab.id) ? null : await this.fingerprint(tab),
           agentControlled: tab.agentControlAt != null,
         };
       }),

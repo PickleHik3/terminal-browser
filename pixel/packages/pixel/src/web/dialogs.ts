@@ -77,7 +77,7 @@ interface RunDialogInfo {
 type RunDialogCallback = (success: boolean, userInput: string) => void;
 
 export class PageDialogs {
-  private readonly open = new Map<AbortController, number>();
+  private readonly open = new Map<AbortController, { contentsId: number; type: DialogType }>();
 
   constructor(private readonly handler: () => DialogHandler | null) {}
 
@@ -96,6 +96,10 @@ export class PageDialogs {
       });
     });
     electronEvents.on("-cancel-dialogs", () => this.dismiss(id));
+    // An agent answers over the debugger, past the box. Electron closes prompt and beforeunload before asking.
+    contents.debugger.on("message", (_event, method) => {
+      if (method === "Page.javascriptDialogClosed") this.dismiss(id, ["alert", "confirm"]);
+    });
     promptAskers.set(id, (event, message, defaultText) => {
       void this.ask(contents, {
         type: "prompt",
@@ -116,7 +120,7 @@ export class PageDialogs {
     const handler = this.handler();
     if (!handler) return Promise.resolve(unansweredDialog(question));
     const cancel = new AbortController();
-    this.open.set(cancel, contents.id);
+    this.open.set(cancel, { contentsId: contents.id, type: question.type });
     return new Promise<DialogAnswer>((resolve) => {
       let answered = false;
       const answer = (result: DialogAnswer) => {
@@ -138,9 +142,10 @@ export class PageDialogs {
     });
   }
 
-  dismiss(contentsId?: number) {
-    for (const [cancel, id] of [...this.open]) {
-      if (contentsId === undefined || id === contentsId) cancel.abort();
+  dismiss(contentsId?: number, types?: DialogType[]) {
+    for (const [cancel, asked] of [...this.open]) {
+      if (contentsId !== undefined && asked.contentsId !== contentsId) continue;
+      if (!types || types.includes(asked.type)) cancel.abort();
     }
   }
 }

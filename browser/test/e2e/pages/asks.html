@@ -1,0 +1,8 @@
+<!doctype html>
+<title>loading</title>
+<script>
+  setTimeout(() => {
+    document.title = "asking";
+    setTimeout(() => (document.title = `confirmed:${confirm("stay?")}`), 200);
+  }, 200);
+</script>
