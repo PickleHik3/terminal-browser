@@ -11,7 +11,7 @@ test("a view's slot is the size Chromium paints: whole CSS pixels times the scal
 });
 
 test("a slot fits its area, and measuring the slot again changes nothing", () => {
-  for (const scale of [1, 1.1, 1.25, 1.7333, 2, 2.4466018676757812, 2.625, 3]) {
+  for (const scale of [1, 414 / 412, 1.1, 1.25, 1.7333, 2, 2.4466018676757812, 2.625, 3]) {
     for (let length = 40; length < 2600; length++) {
       const slot = frameSize(length, length, scale).width;
       assert.ok(slot <= length && length - slot < scale + 1, `${length} at ${scale} gave ${slot}`);

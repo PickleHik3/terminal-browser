@@ -458,7 +458,7 @@ export class PageHost {
       layout,
       dock,
       this.background,
-      this.renderScale,
+      renderScaleFor(layout),
       (action) => this.onDevtoolsAction?.(action),
       () => {
         if (this.devtools !== devtools) return;

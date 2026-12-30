@@ -46,7 +46,7 @@ import type {
 import { PageHost, decideOpenWindow, pageScaleFor } from "./web/host";
 import type { BrowserWindowOptions, OpenWindowDecision, OpenWindowPolicy } from "./web/host";
 import { memoryPartition, persistentPartition, type ProxySetting } from "./web/browser-session";
-import { frameSize, initialWebViewState, paintedLength } from "./web/types";
+import { cssSize, frameSize, initialWebViewState, paintedLength } from "./web/types";
 import type { DevtoolsDock, MediaCapture, SurfaceLayout, WebViewState } from "./web/types";
 import type { ZoomDirection } from "./web/zoom";
 
@@ -548,17 +548,16 @@ export const WebView = forwardRef<WebViewHandle, WebViewProps>(function WebView(
     [registry, entry],
   );
 
-  const popupView = (() => {
-    if (!popup || !page) return null;
-    const headerPx = Math.round(rem * 1.7);
-    const maxW = Math.round(page.width * 0.94);
-    const maxH = Math.round(page.height * 0.94) - headerPx;
-    return {
-      ...popup,
-      width: Math.max(60, Math.min(paintedLength(popup.width, pageScale), maxW)),
-      height: Math.max(60, Math.min(paintedLength(popup.height, pageScale), maxH)),
-    };
-  })();
+  const popupMaxW = Math.max(60, Math.round((page?.width ?? 0) * 0.94));
+  const popupMaxH = Math.max(60, Math.round((page?.height ?? 0) * 0.94) - Math.round(rem * 1.7));
+  const popupView = popup && {
+    ...popup,
+    width: Math.min(paintedLength(popup.width, pageScale), popupMaxW),
+    height: Math.min(paintedLength(popup.height, pageScale), popupMaxH),
+  };
+  useLayoutEffect(() => {
+    if (popup && page) hostRef.current?.popup?.fit(cssSize(popupMaxW, popupMaxH, pageScale));
+  }, [popup, !page, popupMaxW, popupMaxH]);
 
   if (hidden) {
     return <Box style={{ position: "absolute", inset: { top: 0, left: 0 }, width: 0, height: 0 }} />;

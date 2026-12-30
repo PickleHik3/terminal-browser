@@ -65,8 +65,9 @@ export function paintedLength(css: number, scale: number) {
 
 // The most CSS pixels whose painted length fits, so a painted length gives its own CSS length back.
 function cssLength(pixels: number, scale: number) {
-  const css = Math.max(1, Math.ceil((pixels + 1) / scale) - 1);
-  return css > 1 && paintedLength(css, scale) > pixels ? css - 1 : css;
+  let css = Math.max(1, Math.ceil((pixels + 1) / scale));
+  while (css > 1 && paintedLength(css, scale) > pixels) css--;
+  return css;
 }
 
 // The size Chromium paints a view that fits this area. Shown at any other size, a view is
