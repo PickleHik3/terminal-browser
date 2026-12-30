@@ -571,6 +571,7 @@ class Session {
     }
     this.used();
     zoomPages(this.pages(), this.root!.pageZoom);
+    this.silenceUnseen();
     this.registry?.update();
     void this.findOwnPane();
     this.render();
@@ -595,6 +596,7 @@ class Session {
     const zoom = this.root?.pageZoom ?? 1;
     this.root = null;
     zoomPages(this.pages(), 1 / zoom);
+    this.silenceUnseen();
     this.forgetView();
     const { onClose } = this.view;
     this.view = this.ctx;
@@ -650,6 +652,10 @@ class Session {
     return this.tabs.all().flatMap((tab) => tab.page ?? []);
   }
 
+  private silenceUnseen() {
+    for (const page of this.pages()) page.setSilent(!this.root);
+  }
+
   private headlessViewport(): { width: number; height: number } | null {
     if (!this.ctx.headless) return null;
     return this.ctx.headless.viewport ?? HEADLESS_VIEWPORT[this.siteMode ?? "desktop"];
@@ -659,7 +665,7 @@ class Session {
     const size = this.headlessViewport();
     if (!size) return null;
     const { partition, proxy, preload, clipboardRead } = this.pageOptions();
-    return createPage({
+    const page = createPage({
       src: tab.url,
       partition: partition ?? undefined,
       proxy: proxy ?? undefined,
@@ -682,6 +688,8 @@ class Session {
       onPermissionCheck: (check) => this.tabActions.permissionCheck(check),
       onDialog: (request) => this.answerWithoutView(tab.id, request),
     });
+    page.setSilent(!this.root);
+    return page;
   }
 
   // CDP can answer alert and confirm, but it never sees prompt or beforeunload here, so

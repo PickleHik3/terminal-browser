@@ -109,6 +109,10 @@ export class PopupWindow {
     return scaleZoom(this.window.webContents, ratio);
   }
 
+  setAudioMuted(muted: boolean) {
+    if (!this.destroyed) this.window.webContents.setAudioMuted(muted);
+  }
+
   setVisible(visible: boolean) {
     if (this.visible === visible || this.destroyed) return;
     const streamed = this.streams();

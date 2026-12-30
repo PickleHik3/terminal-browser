@@ -186,6 +186,10 @@ export class Page implements PageHandle {
     this.host.setAudioMuted(muted);
   }
 
+  setSilent(silent: boolean) {
+    this.host.setSilent(silent);
+  }
+
   cdp(method: string, params?: Record<string, unknown>) {
     return this.host.cdp(method, params);
   }

@@ -156,6 +156,7 @@ export class PageHost {
   private closeRequest: Promise<boolean> | null = null;
   private resolveClose: ((closed: boolean) => void) | null = null;
   private readonly popups: PopupWindow[] = [];
+  private silent = false;
   onPopupChange: (() => void) | null = null;
   get popup(): PopupWindow | null {
     return this.popups[this.popups.length - 1] ?? null;
@@ -390,8 +391,20 @@ export class PageHost {
 
   setAudioMuted(muted: boolean) {
     if (this.stopped) return;
-    this.window.webContents.setAudioMuted(muted);
     this.updateState({ muted });
+    this.applySound();
+  }
+
+  /** No sound from the page or its popups, whatever the tab's own mute says. */
+  setSilent(silent: boolean) {
+    if (this.stopped) return;
+    this.silent = silent;
+    this.applySound();
+  }
+
+  private applySound() {
+    this.window.webContents.setAudioMuted(this.state.muted || this.silent);
+    for (const popup of this.popups) popup.setAudioMuted(this.silent);
   }
 
   resize(layout: SurfaceLayout, options?: { keepFrame?: boolean }) {
@@ -898,6 +911,7 @@ export class PageHost {
       (details) => this.handleWindowOpen(details, child.webContents),
     );
     popup.setTerminalVisible(this.terminalVisible);
+    popup.setAudioMuted(this.silent);
     popup.onCursorChange = () => {
       if (this.popup === popup) this.onCursorChange?.(popup.cursorShape);
     };
