@@ -157,7 +157,7 @@ export class PopupWindow {
     });
     if (!this.visible) return;
     await this.cdp("Page.stopScreencast");
-    await this.cdp("Page.startScreencast", this.screencastParams());
+    if (this.visible) await this.cdp("Page.startScreencast", this.screencastParams());
   }
 
   private focus(): Promise<void> | undefined {
