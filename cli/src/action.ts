@@ -91,24 +91,26 @@ function parseTabs(stdout: string): AgentTab[] {
   }));
 }
 
-function agentTabs(binary: string, browser: Browser): AgentTab[] {
+function connectAgent(binary: string, browser: Browser) {
   const session = sessionName(browser);
   const port = String(browser.cdpPort);
   const listing = runAgent(binary, ["--session", session, "--cdp", port, "tab", "list", "--json"]);
-  if (listing.status === 0) {
-    try {
-      return parseTabs(listing.stdout);
-    } catch {}
-  }
+  if (listing.status === 0) return;
   const reconnect = runAgent(binary, ["--session", session, "connect", port, "--json"]);
   if (reconnect.status !== 0) {
     throw new Error(
       `could not connect agent-browser to terminal browser ${recordKey(browser)} on port ${port}${agentError(reconnect.stdout)}`,
     );
   }
-  const retry = runAgent(binary, ["--session", session, "tab", "list", "--json"]);
-  if (retry.status !== 0) throw new Error(`agent-browser could not list tabs after reconnecting${agentError(retry.stdout)}`);
-  return parseTabs(retry.stdout);
+}
+
+// Pinned, agent-browser stays on the tab it is given. Otherwise it moves to any page that opens in the
+// profile, which can be the user's. The first connection is not pinned: that would open a blank tab.
+function agentTabs(binary: string, browser: Browser): AgentTab[] {
+  connectAgent(binary, browser);
+  const listing = runAgent(binary, ["--session", sessionName(browser), "--pin-tab", "tab", "list", "--json"]);
+  if (listing.status !== 0) throw new Error(`agent-browser could not list tabs${agentError(listing.stdout)}`);
+  return parseTabs(listing.stdout);
 }
 
 // agent-browser lists the pages of every browser in the profile, so only the target tells them apart.
