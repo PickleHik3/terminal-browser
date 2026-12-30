@@ -23,6 +23,7 @@ export class PopupWindow {
   private readonly surface: Surface;
   private readonly onChange: () => void;
   private readonly renderScale: number;
+  private readonly wanted: { width: number; height: number };
   private stateValue: PopupState;
   private visible = true;
   private focused = false;
@@ -43,6 +44,7 @@ export class PopupWindow {
     this.surface = surface;
     this.onChange = onChange;
     this.renderScale = renderScale;
+    this.wanted = size;
     this.stateValue = {
       url: window.webContents.getURL(),
       title: "",
@@ -82,7 +84,7 @@ export class PopupWindow {
       this.surface.clear();
       onClosed();
     });
-    void this.startStreaming(size, renderScale).catch(() => {});
+    void this.startStreaming().catch(() => {});
     this.focus();
   }
 
@@ -119,7 +121,7 @@ export class PopupWindow {
     };
   }
 
-  private async startStreaming(size: { width: number; height: number }, renderScale: number) {
+  private async startStreaming() {
     await this.attachCdp();
     this.window.webContents.debugger.on("message", (_event, method, params) => {
       if (method !== "Page.screencastFrame") return;
@@ -134,13 +136,28 @@ export class PopupWindow {
     await this.cdp("Page.enable");
     const emulation = currentDeviceEmulation();
     if (emulation) await emulateMobile(this.window.webContents, (method, params) => this.cdp(method, params), emulation);
+    await this.applySize();
+  }
+
+  /** Lays the page out again in what fits, e.g. when the keyboard takes part of the terminal. */
+  fit(limit: { width: number; height: number }) {
+    const width = Math.min(this.wanted.width, limit.width);
+    const height = Math.min(this.wanted.height, limit.height);
+    if (this.destroyed || (width === this.stateValue.width && height === this.stateValue.height)) return;
+    this.update({ width, height });
+    void this.applySize().catch(() => {});
+  }
+
+  private async applySize() {
     await this.cdp("Emulation.setDeviceMetricsOverride", {
-      width: size.width,
-      height: size.height,
-      deviceScaleFactor: renderScale,
-      mobile: !!emulation,
+      width: this.stateValue.width,
+      height: this.stateValue.height,
+      deviceScaleFactor: this.renderScale,
+      mobile: !!currentDeviceEmulation(),
     });
-    await this.cdp("Page.startScreencast", this.screencastParams());
+    if (!this.visible) return;
+    await this.cdp("Page.stopScreencast");
+    if (this.visible) await this.cdp("Page.startScreencast", this.screencastParams());
   }
 
   private focus(): Promise<void> | undefined {

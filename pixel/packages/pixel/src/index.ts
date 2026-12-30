@@ -6,7 +6,8 @@ export type { RelaunchRequest } from "./relaunch";
 export type { Instance } from "./instances";
 export { findOwner, listInstances } from "./instances";
 export { WebView } from "./webview";
-export { initialWebViewState } from "./web/types";
+export { frameSize, initialWebViewState } from "./web/types";
+export { pageScaleFor } from "./web/host";
 export type {
   DownloadProgress,
   OpenWindowDecision,

@@ -42,6 +42,10 @@ export class Surface {
     }
   }
 
+  presentArea(bgra: Buffer, area: DamageRect, width: number, height: number): boolean {
+    return this.closed || this.engine.updateSurfaceArea(this.id, bgra, area, width, height);
+  }
+
   clear(): void {
     if (this.closed) return;
     this.engine.removeSurface(this.id);

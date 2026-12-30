@@ -3,7 +3,7 @@ import net from "node:net";
 import path from "node:path";
 
 import { app, clipboard, screen, shell, systemPreferences } from "electron";
-import { createRoot, initialWebViewState, setDeviceEmulation } from "@zenbu-labs/pixel";
+import { createRoot, initialWebViewState, pageScaleFor, setDeviceEmulation } from "@zenbu-labs/pixel";
 import type {
   DevtoolsDock,
   DownloadProgress,
@@ -2024,6 +2024,7 @@ class Session {
     const result = computeLayout(
       info,
       this.root.displayScale,
+      this.tabs.activeHandle?.scale ?? pageScaleFor(info, this.root.displayScale),
       reviewing ? null : placement,
       reviewing ? recordBarHeight(info) : 0,
       {

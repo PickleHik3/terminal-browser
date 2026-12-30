@@ -25,6 +25,8 @@ export interface NativeEngine {
     height: number,
     damage?: DamageRect,
   ): void;
+  // The pixels of one area alone. False when the engine needs a whole frame first.
+  updateSurfaceArea(id: number, bgra: Buffer, area: DamageRect, width: number, height: number): boolean;
   updateSurfaceTexture?(
     id: number,
     handle: number,

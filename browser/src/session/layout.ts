@@ -1,3 +1,4 @@
+import { frameSize } from "@zenbu-labs/pixel";
 import type { DevtoolsDock, EngineInfo } from "@zenbu-labs/pixel";
 
 export interface SurfaceLayout {
@@ -8,13 +9,6 @@ export interface SurfaceLayout {
   scale: number;
 }
 
-function snapToCssGrid(width: number, height: number, scale: number) {
-  const css = {
-    width: Math.max(1, Math.floor(width / scale)),
-    height: Math.max(1, Math.floor(height / scale)),
-  };
-  return { width: Math.round(css.width * scale), height: Math.round(css.height * scale) };
-}
 import type { ChromeLayout } from "../ui/types";
 
 export interface SessionLayout {
@@ -97,6 +91,7 @@ export interface ChromeOptions {
 export function computeLayout(
   info: EngineInfo,
   scale: number,
+  pageScale: number,
   devtools: DevtoolsPlacement | null,
   recordBar: number,
   options: ChromeOptions,
@@ -132,14 +127,14 @@ export function computeLayout(
   };
   const gap = Math.max(2, Math.round(info.basePx * 0.25));
   const split = splitForDevtools(chrome.page, devtools, gap);
-  chrome.page = { ...split.page, ...snapToCssGrid(split.page.width, split.page.height, scale) };
+  chrome.page = { ...split.page, ...frameSize(split.page.width, split.page.height, pageScale) };
   chrome.devtools = split.devtools && {
     ...split.devtools,
-    ...snapToCssGrid(split.devtools.width, split.devtools.height, scale),
+    ...frameSize(split.devtools.width, split.devtools.height, scale),
   };
   return {
     chrome,
-    surface: { ...chrome.page, scale },
+    surface: { ...chrome.page, scale: pageScale },
     devtools: chrome.devtools ? { ...chrome.devtools, scale } : null,
   };
 }

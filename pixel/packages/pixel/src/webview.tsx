@@ -43,10 +43,10 @@ import type {
   PermissionCheckAnswer,
   PermissionRequest,
 } from "./web/browser-session";
-import { PageHost, decideOpenWindow } from "./web/host";
+import { PageHost, decideOpenWindow, pageScaleFor } from "./web/host";
 import type { BrowserWindowOptions, OpenWindowDecision, OpenWindowPolicy } from "./web/host";
 import { memoryPartition, persistentPartition, type ProxySetting } from "./web/browser-session";
-import { initialWebViewState, snapToCssGrid } from "./web/types";
+import { cssSize, frameSize, initialWebViewState, paintedLength } from "./web/types";
 import type { DevtoolsDock, MediaCapture, SurfaceLayout, WebViewState } from "./web/types";
 import type { ZoomDirection } from "./web/zoom";
 
@@ -88,6 +88,8 @@ export interface WebViewProps {
 export interface WebViewHandle {
   readonly webContents: Electron.WebContents;
   readonly state: WebViewState;
+  /** Screen pixels per CSS pixel of the page, fixed when its window opens. */
+  readonly scale: number;
   onChange(listener: (state: WebViewState) => void): () => void;
   loadURL(url: string): void;
   focus(): void;
@@ -197,15 +199,16 @@ export const WebView = forwardRef<WebViewHandle, WebViewProps>(function WebView(
     return event.key === "escape";
   };
 
+  const [pageScale] = useState(() => pageScaleFor(registry.root.info, scale));
   const inner: Rect | null = rect ? { x: 0, y: 0, width: rect.width, height: rect.height } : null;
   const dockOpen = devtoolsOpen && !entry.externalDevtools;
   const gap = Math.max(2, Math.round(rem * 0.25));
   const split = inner ? splitForDevtools(inner, dockOpen ? { dock, fraction } : null, gap) : null;
   const page = split
-    ? { ...split.page, ...snapToCssGrid(split.page.width, split.page.height, scale) }
+    ? { ...split.page, ...frameSize(split.page.width, split.page.height, pageScale) }
     : null;
   const devtoolsRect = split?.devtools
-    ? { ...split.devtools, ...snapToCssGrid(split.devtools.width, split.devtools.height, scale) }
+    ? { ...split.devtools, ...frameSize(split.devtools.width, split.devtools.height, scale) }
     : null;
 
   const keepFrame = () => dragging.current || propsRef.current.keepFrame !== false;
@@ -267,6 +270,7 @@ export const WebView = forwardRef<WebViewHandle, WebViewProps>(function WebView(
         clipboardRead: !!initial.clipboardRead,
         proxy: initial.proxy ?? null,
         browserWindowOptions,
+        mobileZoom: pageScale / scale,
       },
       (state) => {
         debug("state", state);
@@ -414,8 +418,8 @@ export const WebView = forwardRef<WebViewHandle, WebViewProps>(function WebView(
     }
     const pageRect = page ?? { x: 0, y: 0 };
     setMenu({
-      x: pageRect.x + params.x * scale,
-      y: pageRect.y + params.y * scale,
+      x: pageRect.x + params.x * pageScale,
+      y: pageRect.y + params.y * pageScale,
       pageX: params.x,
       pageY: params.y,
       items,
@@ -502,6 +506,7 @@ export const WebView = forwardRef<WebViewHandle, WebViewProps>(function WebView(
         get state() {
           return stateRef.current;
         },
+        scale: pageScale,
         onChange: (listener) => {
           changeListeners.current.add(listener);
           return () => {
@@ -543,17 +548,16 @@ export const WebView = forwardRef<WebViewHandle, WebViewProps>(function WebView(
     [registry, entry],
   );
 
-  const popupView = (() => {
-    if (!popup || !page) return null;
-    const headerPx = Math.round(rem * 1.7);
-    const maxW = Math.round(page.width * 0.94);
-    const maxH = Math.round(page.height * 0.94) - headerPx;
-    return {
-      ...popup,
-      width: Math.max(60, Math.min(Math.round(popup.width * scale), maxW)),
-      height: Math.max(60, Math.min(Math.round(popup.height * scale), maxH)),
-    };
-  })();
+  const popupMaxW = Math.max(60, Math.round((page?.width ?? 0) * 0.94));
+  const popupMaxH = Math.max(60, Math.round((page?.height ?? 0) * 0.94) - Math.round(rem * 1.7));
+  const popupView = popup && {
+    ...popup,
+    width: Math.min(paintedLength(popup.width, pageScale), popupMaxW),
+    height: Math.min(paintedLength(popup.height, pageScale), popupMaxH),
+  };
+  useLayoutEffect(() => {
+    if (popup && page) hostRef.current?.popup?.fit(cssSize(popupMaxW, popupMaxH, pageScale));
+  }, [popup, !page, popupMaxW, popupMaxH]);
 
   if (hidden) {
     return <Box style={{ position: "absolute", inset: { top: 0, left: 0 }, width: 0, height: 0 }} />;

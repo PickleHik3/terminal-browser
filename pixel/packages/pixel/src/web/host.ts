@@ -17,7 +17,7 @@ import type { DevtoolsAction } from "./devtools";
 import { frameRate, onFrameRateChange } from "./frame-rate";
 import { PageInput } from "./input";
 import { offscreenPreferences } from "./offscreen";
-import { BitmapPresenter, presentPaint } from "./paint";
+import { presentPaint } from "./paint";
 import { PopupWindow } from "./popup";
 import { prepareSession } from "./session";
 import { colorSchemeFor, cssSize, initialWebViewState } from "./types";
@@ -83,6 +83,7 @@ export interface HostOptions {
   clipboardRead: boolean;
   proxy: ProxySetting | null;
   browserWindowOptions: BrowserWindowOptions;
+  mobileZoom: number;
 }
 
 const MOBILE_CSS_WIDTH = 412;
@@ -121,7 +122,6 @@ export class PageHost {
   private visible = true;
   private framePinned = false;
   private wholeSurfaceNext = true;
-  private readonly bitmaps: BitmapPresenter;
   private lastFrameSize: { width: number; height: number } | null = null;
   onFrameSubmitted: (() => void) | null = null;
   cursorShape: PointerShape = "default";
@@ -157,10 +157,9 @@ export class PageHost {
     this.clipboardRead = options.clipboardRead;
     this.browserWindowOptions = options.browserWindowOptions;
     this.surface = surface;
-    this.bitmaps = new BitmapPresenter(surface);
     this.popupSurface = popupSurface;
     this.background = options.background;
-    this.mobileZoom = currentDeviceEmulation() ? mobileZoomFor(layout) : 1;
+    this.mobileZoom = options.mobileZoom;
     layout = this.zoomed(layout);
     this.layout = layout;
     this.onState = onState;
@@ -212,17 +211,14 @@ export class PageHost {
               height: shmFrame.frameInfo.contentRect.height,
             }
           : image.getSize();
-      const presented =
-        event.texture || shmFrame
-          ? presentPaint(
-              this.surface,
-              event.texture,
-              shmFrame,
-              image,
-              dirtyRect,
-              this.wholeSurfaceNext,
-            )
-          : this.bitmaps.push(image, dirtyRect, this.wholeSurfaceNext);
+      const presented = presentPaint(
+        this.surface,
+        event.texture,
+        shmFrame,
+        image,
+        dirtyRect,
+        this.wholeSurfaceNext,
+      );
       if (!presented) return;
       this.wholeSurfaceNext = false;
       this.lastFrameSize = size;
@@ -462,7 +458,7 @@ export class PageHost {
       layout,
       dock,
       this.background,
-      this.renderScale,
+      renderScaleFor(layout),
       (action) => this.onDevtoolsAction?.(action),
       () => {
         if (this.devtools !== devtools) return;
@@ -739,8 +735,11 @@ export class PageHost {
   }
 }
 
-function mobileZoomFor(layout: SurfaceLayout) {
-  return Math.min(3, Math.max(1, cssSize(layout.width, layout.height, layout.scale).width / MOBILE_CSS_WIDTH));
+/** Screen pixels per CSS pixel of a page whose window opens now, in a terminal of this size. */
+export function pageScaleFor(terminal: { width: number; height: number }, scale: number) {
+  if (!currentDeviceEmulation()) return scale;
+  const { width } = cssSize(terminal.width, terminal.height, scale);
+  return scale * Math.min(3, Math.max(1, width / MOBILE_CSS_WIDTH));
 }
 
 function renderScaleFor(layout: SurfaceLayout) {

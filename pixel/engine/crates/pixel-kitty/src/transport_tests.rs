@@ -89,10 +89,14 @@ fn open_pty() -> (std::fs::File, std::fs::File) {
     };
     assert_eq!(ok, 0, "openpty failed");
     #[allow(unsafe_code)]
-    unsafe {
+    let (master, slave) = unsafe {
         use std::os::unix::io::FromRawFd as _;
         (std::fs::File::from_raw_fd(master), std::fs::File::from_raw_fd(slave))
-    }
+    };
+    let mut raw = rustix::termios::tcgetattr(&slave).unwrap();
+    raw.make_raw();
+    rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &raw).unwrap();
+    (master, slave)
 }
 
 fn graphics_error(seen: &[u8]) -> Option<Vec<u8>> {
@@ -138,9 +142,6 @@ fn transport_terminal(
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     let (master, slave) = open_pty();
-    let mut raw = rustix::termios::tcgetattr(&slave).unwrap();
-    raw.make_raw();
-    rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &raw).unwrap();
     let tty = PtyTty { file: slave, wrapper, pending: Vec::new() };
     let term = Kitty::blank(tty.output().unwrap(), wrapper, None);
     let client = FakeTmuxClient {
@@ -263,9 +264,6 @@ fn the_image_rate_env_var_reads_auto_uncapped_or_megabytes_and_ignores_the_rest(
 
 fn ssh_terminal(answer: Option<&'static [u8]>, delay: Duration) -> (Kitty, PtyTty) {
     let (master, slave) = open_pty();
-    let mut raw = rustix::termios::tcgetattr(&slave).unwrap();
-    raw.make_raw();
-    rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &raw).unwrap();
     let tty = PtyTty { file: slave, wrapper: Wrapper::None, pending: Vec::new() };
     let term = Kitty::blank(tty.output().unwrap(), Wrapper::None, None);
     let mut reader = master;
@@ -351,9 +349,6 @@ fn over_ssh_each_frame_asks_for_an_answer_and_holds_the_next_until_it_comes() {
 #[test]
 fn local_frames_carry_no_answer_request() {
     let (master, slave) = open_pty();
-    let mut raw = rustix::termios::tcgetattr(&slave).unwrap();
-    raw.make_raw();
-    rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &raw).unwrap();
     let mut term = Kitty::blank(Output::new(Box::new(slave), None), Wrapper::None, None);
     term.choose_pacing(&Env::default());
     term.write_synchronized(b"frame").unwrap();
@@ -371,4 +366,41 @@ fn ssh_from_this_machine_still_probes_frame_files() {
     assert!(present::ssh_from_another_machine(&ssh_env()));
     assert!(present::ssh_from_another_machine(&Env(HashMap::from([("SSH_TTY".to_string(), "/dev/pts/3".to_string())]))));
     assert!(!present::ssh_from_another_machine(&Env::default()));
+}
+
+fn launcher_env() -> Env {
+    Env(HashMap::from([("TERM_PROGRAM".to_string(), "termux-launcher".to_string())]))
+}
+
+#[test]
+fn a_busy_launcher_still_gets_frame_files_and_is_known_by_its_own_answer() {
+    let (mut term, mut tty) = ssh_terminal(
+        Some(b"\x1bP>|termux-launcher(2.0.1)\x1b\\\x1b[?62;22c"),
+        Duration::from_millis(600),
+    );
+    assert_eq!(
+        term.probe_identity(&mut tty, &launcher_env()).unwrap(),
+        present::Identity::TermuxLauncher { version: (2, 0, 1), fast_core: false }
+    );
+
+    let (master, slave) = open_pty();
+    let mut tty = PtyTty { file: slave, wrapper: Wrapper::None, pending: Vec::new() };
+    let mut answering = master.try_clone().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        answering.write_all(b"\x1b_Gi=300;OK\x1b\\").unwrap();
+    });
+    let mut term = Kitty::blank(tty.output().unwrap(), Wrapper::None, None);
+    term.launcher = true;
+    assert_eq!(term.probe_frame_file(&mut tty).unwrap(), Some(true));
+}
+
+#[test]
+fn launcher_frames_are_not_paced() {
+    let (mut term, mut tty) = ssh_terminal(Some(b"\x1b[?62;22c"), Duration::ZERO);
+    let env = launcher_env();
+    term.identity = term.probe_identity(&mut tty, &env).unwrap();
+    assert!(term.answers_device_attributes);
+    term.choose_pacing(&env);
+    assert!(!term.pacing.on());
 }

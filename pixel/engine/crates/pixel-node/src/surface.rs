@@ -38,6 +38,7 @@ enum Pending {
 struct Slot {
     pending: Option<Pending>,
     spare: Option<Vec<u8>>,
+    whole: Option<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -55,6 +56,10 @@ impl SurfaceMailbox {
     pub fn submit(&self, id: u32, pixels: SurfacePixels, damage: Option<Rect>, scroll_tree: Option<Arc<ScrollTree>>) {
         let mut slots = self.slots.lock().unwrap_or_else(|error| error.into_inner());
         let slot = slots.entry(id).or_default();
+        slot.whole = match &pixels {
+            SurfacePixels::Owned { width, height, .. } => Some((*width, *height)),
+            _ => None,
+        };
         let damage: Option<Vec<Rect>> = match slot.pending.take() {
             Some(Pending::Frame(dropped)) => {
                 self.coalesced.fetch_add(1, Ordering::Relaxed);
@@ -81,6 +86,51 @@ impl SurfaceMailbox {
         self.submitted.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Updates one area of a surface from that area's pixels alone. False when the surface has not
+    /// had a whole frame of this size, which must come first.
+    pub fn patch(&self, id: u32, area: Rect, area_bgra: &[u8], width: u32, height: u32) -> bool {
+        let row_bytes = area.w as usize * 4;
+        if area.is_empty()
+            || area.clamped(width, height) != area
+            || area_bgra.len() < row_bytes * area.h as usize
+        {
+            return false;
+        }
+        let mut slots = self.slots.lock().unwrap_or_else(|error| error.into_inner());
+        let slot = slots.entry(id).or_default();
+        if slot.whole != Some((width, height)) {
+            return false;
+        }
+        let (mut bgra, damage) = match slot.pending.take() {
+            Some(Pending::Frame(SurfaceFrame { pixels: SurfacePixels::Owned { bgra, .. }, damage, .. })) => {
+                self.coalesced.fetch_add(1, Ordering::Relaxed);
+                (bgra, damage.map(|mut list| {
+                    list.push(area);
+                    list
+                }))
+            }
+            _ => {
+                // Only the damaged area of a frame is read, so the rest may hold an older frame.
+                let mut bgra = slot.spare.take().unwrap_or_default();
+                bgra.resize(width as usize * height as usize * 4, 0);
+                (bgra, Some(vec![area]))
+            }
+        };
+        let stride = width as usize * 4;
+        for (row, source) in area_bgra.chunks_exact(row_bytes).take(area.h as usize).enumerate() {
+            let start = (area.y as usize + row) * stride + area.x as usize * 4;
+            bgra[start..start + row_bytes].copy_from_slice(source);
+        }
+        slot.pending = Some(Pending::Frame(SurfaceFrame {
+            id,
+            pixels: SurfacePixels::Owned { bgra, width, height },
+            damage,
+            scroll_tree: None,
+        }));
+        self.submitted.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     pub fn take_spare(&self, id: u32) -> Vec<u8> {
         let mut slots = self.slots.lock().unwrap_or_else(|error| error.into_inner());
         slots
@@ -95,6 +145,7 @@ impl SurfaceMailbox {
         let mut slots = self.slots.lock().unwrap_or_else(|error| error.into_inner());
         let slot = slots.entry(id).or_default();
         slot.pending = Some(Pending::Remove);
+        slot.whole = None;
     }
 
     pub fn take(&self) -> Vec<SurfaceCommand> {
@@ -190,6 +241,54 @@ mod tests {
             panic!("expected a frame");
         };
         assert_eq!(frame.damage, None);
+    }
+
+    fn frame(command: &SurfaceCommand) -> (&[u8], &Option<Vec<Rect>>) {
+        let SurfaceCommand::Frame(SurfaceFrame { pixels: SurfacePixels::Owned { bgra, .. }, damage, .. }) = command else {
+            panic!("expected a frame of owned pixels");
+        };
+        (bgra, damage)
+    }
+
+    fn row(bytes: [u8; 3]) -> SurfacePixels {
+        SurfacePixels::Owned { bgra: bytes.iter().flat_map(|&b| [b; 4]).collect(), width: 3, height: 1 }
+    }
+
+    #[test]
+    fn an_area_is_refused_until_a_whole_frame_of_that_size_came() {
+        let mailbox = SurfaceMailbox::default();
+        assert!(!mailbox.patch(1, rect(1, 1), &[9; 4], 3, 1), "nothing there yet");
+        mailbox.submit(1, row([1, 2, 3]), None, None);
+        assert!(mailbox.patch(1, rect(1, 1), &[9; 4], 3, 1));
+        assert!(!mailbox.patch(1, rect(1, 1), &[9; 4], 4, 1), "the view was resized");
+        assert!(!mailbox.patch(1, rect(2, 2), &[9; 8], 3, 1), "outside the surface");
+        assert!(!mailbox.patch(1, rect(0, 2), &[9; 4], 3, 1), "too few pixels");
+        mailbox.remove(1);
+        assert!(!mailbox.patch(1, rect(1, 1), &[9; 4], 3, 1), "the surface was cleared");
+    }
+
+    #[test]
+    fn an_area_lands_in_the_frame_still_waiting() {
+        let mailbox = SurfaceMailbox::default();
+        mailbox.submit(1, row([1, 2, 3]), None, None);
+        assert!(mailbox.patch(1, rect(1, 1), &[9; 4], 3, 1));
+        let commands = mailbox.take();
+        let (bgra, damage) = frame(&commands[0]);
+        assert_eq!(bgra, &[1, 1, 1, 1, 9, 9, 9, 9, 3, 3, 3, 3]);
+        assert_eq!(damage, &None, "the waiting frame was a whole one");
+    }
+
+    #[test]
+    fn areas_after_a_taken_frame_carry_only_their_own_damage() {
+        let mailbox = SurfaceMailbox::default();
+        mailbox.submit(1, row([1, 2, 3]), None, None);
+        mailbox.take();
+        assert!(mailbox.patch(1, rect(0, 1), &[7; 4], 3, 1));
+        assert!(mailbox.patch(1, rect(2, 1), &[8; 4], 3, 1));
+        let commands = mailbox.take();
+        let (bgra, damage) = frame(&commands[0]);
+        assert_eq!((&bgra[..4], &bgra[8..]), (&[7u8; 4][..], &[8u8; 4][..]));
+        assert_eq!(damage, &Some(vec![rect(0, 1), rect(2, 1)]));
     }
 
     #[test]

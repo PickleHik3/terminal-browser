@@ -15,7 +15,7 @@ mod transport_tests;
 mod wrapper;
 
 pub use herdr::HerdrTarget;
-pub use present::over_ssh;
+pub use present::waits_for_attributes;
 pub use kitty::kitty_transmit;
 pub use wrapper::Wrapper;
 
@@ -84,6 +84,7 @@ pub struct Kitty {
     transport: FrameTransport,
     transport_retry: TransportRetry,
     relayed_replies: bool,
+    launcher: bool,
     herdr: Option<herdr::Herdr>,
     herdr_target: Option<HerdrTarget>,
     herdr_retry: Option<(Instant, Duration)>,
@@ -165,6 +166,7 @@ impl Kitty {
                 kitty.relayed_replies = env
                     .var("PIXEL_TERMINAL_FEATURES")
                     .is_some_and(|features| features.split(',').any(|feature| feature.trim() == "local-terminal"));
+                kitty.launcher = present::in_termux_launcher(env);
                 kitty.transport = kitty.probe_transport(tty, env)?;
                 kitty.identity = kitty.probe_identity(tty, env)?;
                 kitty.present = kitty.choose_present(tty, env)?;
@@ -186,6 +188,7 @@ impl Kitty {
             transport: FrameTransport::Inline,
             transport_retry: TransportRetry::Settled,
             relayed_replies: false,
+            launcher: false,
             herdr: None,
             herdr_target,
             herdr_retry: None,
@@ -345,7 +348,13 @@ impl Kitty {
     }
 
     fn frame_probe_ms(&self) -> u64 {
-        if self.relayed_replies { RELAYED_PROBE_TIMEOUT_MS } else { FRAME_PROBE_TIMEOUT_MS }
+        if self.launcher {
+            present::ATTRIBUTES_TIMEOUT_MS
+        } else if self.relayed_replies {
+            RELAYED_PROBE_TIMEOUT_MS
+        } else {
+            FRAME_PROBE_TIMEOUT_MS
+        }
     }
 
     fn probe_frame_file(&mut self, tty: &mut dyn Tty) -> io::Result<Option<bool>> {
