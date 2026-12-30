@@ -65,10 +65,10 @@ impl Kitty {
                     let data = super::copy_rect(canvas, patch.rect, frame.premultiplied);
                     match self.patch_medium() {
                         Some(medium) => {
-                            let name = pixel_core::profiler::span("kitty.handoff", || {
+                            let handed = pixel_core::profiler::span("kitty.handoff", || {
                                 self.hand_off_payload(medium, data.len(), |out| out.copy_from_slice(&data))
                             })?;
-                            out.extend_from_slice(&crate::kitty::kitty_frame_edit_named(edit, &name, medium, self.wrapper));
+                            out.extend_from_slice(&crate::kitty::kitty_frame_edit_named(edit, &handed, self.wrapper));
                         }
                         None => out.extend_from_slice(&crate::kitty::kitty_frame_edit_inline(edit, &data, self.wrapper)),
                     }

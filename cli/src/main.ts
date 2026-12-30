@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
@@ -190,7 +192,7 @@ function connectDaemon(): Promise<net.Socket> {
   });
 }
 
-function spawnDaemon() {
+function spawnDaemon(): ChildProcess {
   const { command, cwd } = browserLaunchCommand(["--daemon"]);
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith("PIXEL_") || PASSED_TO_DAEMON.has(key)),
@@ -198,18 +200,34 @@ function spawnDaemon() {
   env.NODE_ENV ??= "production";
   const child = spawn(command[0], command.slice(1), { cwd, detached: true, stdio: "ignore", env });
   child.unref();
+  return child;
 }
+
+// Electron reserves more than 200 GB of address space as it starts. A phone's processes have 512 GB,
+// laid out at random, and now and then no gap is left that is large enough: it stops on a trap
+// before it has run any of our code, and the next start is laid out differently.
+const DAEMON_STARTS = 4;
 
 async function daemonSocket(): Promise<net.Socket> {
   try {
     return await connectDaemon();
   } catch {}
-  spawnDaemon();
+  let starts = 0;
+  let trapped = false;
+  const start = () => {
+    starts += 1;
+    trapped = false;
+    spawnDaemon().once("exit", (code, signal) => {
+      trapped = signal === "SIGTRAP" || code === 128 + os.constants.signals.SIGTRAP;
+    });
+  };
+  start();
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     try {
       return await connectDaemon();
     } catch {
+      if (trapped && starts < DAEMON_STARTS) start();
       await sleep(200);
     }
   }

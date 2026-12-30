@@ -1,8 +1,17 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { urlHost } from "../url";
 
-const OUTPUT_ROOT = "/tmp/recordings";
+// Android has a /tmp that apps can't write to; Termux's own is in TMPDIR.
+export function tempRoot(): string {
+  try {
+    fs.accessSync("/tmp", fs.constants.W_OK | fs.constants.X_OK);
+    return "/tmp";
+  } catch {
+    return os.tmpdir();
+  }
+}
 
 export function stampedName(pageUrl: string): string {
   const now = new Date();
@@ -13,7 +22,7 @@ export function stampedName(pageUrl: string): string {
 }
 
 export function newRecordingDir(pageUrl: string): string {
-  const base = path.join(OUTPUT_ROOT, stampedName(pageUrl));
+  const base = path.join(tempRoot(), "recordings", stampedName(pageUrl));
   for (let i = 0; ; i++) {
     const dir = i === 0 ? base : `${base}-${i + 1}`;
     if (!fs.existsSync(dir)) return dir;

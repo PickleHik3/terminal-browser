@@ -3,11 +3,10 @@ import path from "node:path";
 import { ClipboardItem, clipboard, nativeImage } from "electron";
 import type { NativeImage, Rectangle, WebContents } from "electron";
 import type { WebViewHandle } from "@zenbu-labs/pixel";
-import { stampedName } from "../record/paths";
+import { stampedName, tempRoot } from "../record/paths";
 import type { GrabRegion } from "./grab";
 import type { Screenshot } from "./target";
 
-const OUTPUT_ROOT = "/tmp/terminal-browser/screenshots";
 const CAPTION_MAX_LINES = 24;
 
 const OVERLAY = `document.querySelector("[data-react-grab]")`;
@@ -81,8 +80,9 @@ async function captureRegion(view: WebViewHandle, region: GrabRegion): Promise<N
 }
 
 function saveScreenshot(png: Buffer, pageUrl: string): string {
-  fs.mkdirSync(OUTPUT_ROOT, { recursive: true });
-  const base = path.join(OUTPUT_ROOT, stampedName(pageUrl));
+  const dir = path.join(tempRoot(), "terminal-browser", "screenshots");
+  fs.mkdirSync(dir, { recursive: true });
+  const base = path.join(dir, stampedName(pageUrl));
   for (let i = 0; ; i++) {
     const file = i === 0 ? `${base}.png` : `${base}-${i + 1}.png`;
     if (fs.existsSync(file)) continue;

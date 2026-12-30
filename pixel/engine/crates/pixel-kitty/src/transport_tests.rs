@@ -3,6 +3,7 @@ use std::io::{Read as _, Write as _};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::present::DEVICE_ATTRIBUTES_QUERY;
 
 #[derive(Default)]
 struct Env(HashMap<String, String>);
@@ -403,4 +404,111 @@ fn launcher_frames_are_not_paced() {
     assert!(term.answers_device_attributes);
     term.choose_pacing(&env);
     assert!(!term.pacing.on());
+}
+
+// A pane whose device attributes and graphics answers come `attributes` and `graphics` after each
+// query, or never.
+fn pane(attributes: Option<Duration>, graphics: Option<Duration>) -> (Kitty, PtyTty) {
+    let (master, slave) = open_pty();
+    let tty = PtyTty { file: slave, wrapper: Wrapper::None, pending: Vec::new() };
+    let mut term = Kitty::blank(tty.output().unwrap(), Wrapper::None, None);
+    term.launcher = true;
+    let mut reader = master;
+    std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut byte = [0u8; 1];
+        while reader.read_exact(&mut byte).is_ok() {
+            seen.push(byte[0]);
+            let (delay, answer) = if seen.ends_with(DEVICE_ATTRIBUTES_QUERY) {
+                (attributes, &b"\x1b[?62;22c"[..])
+            } else if seen.ends_with(b"\x1b\\") && graphics_error(&seen).is_some() {
+                (graphics, &b"k\x1b_Gi=300;OK\x1b\\"[..])
+            } else {
+                continue;
+            };
+            seen.clear();
+            let Some(delay) = delay else { continue };
+            let mut out = reader.try_clone().unwrap();
+            if delay.is_zero() {
+                out.write_all(answer).unwrap();
+            } else {
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    let _ = out.write_all(answer);
+                });
+            }
+        }
+    });
+    (term, tty)
+}
+
+#[test]
+fn a_multiplexer_that_drops_the_graphics_query_does_not_hold_up_the_start() {
+    let (mut term, mut tty) = pane(Some(Duration::ZERO), None);
+    let started = Instant::now();
+    assert_eq!(term.probe_frame_file(&mut tty).unwrap(), None);
+    assert!(started.elapsed() < Duration::from_millis(1000), "took {:?}", started.elapsed());
+    assert!(tty.pending.is_empty(), "left in the input: {:?}", tty.pending);
+}
+
+#[test]
+fn a_multiplexer_that_answers_the_attributes_itself_still_passes_the_graphics_answer_on() {
+    let (mut term, mut tty) = pane(Some(Duration::ZERO), Some(Duration::from_millis(120)));
+    assert_eq!(term.probe_frame_file(&mut tty).unwrap(), Some(true));
+}
+
+#[test]
+fn the_launchers_answers_leave_only_typed_keys_in_the_input() {
+    let (mut term, mut tty) = pane(Some(Duration::ZERO), Some(Duration::ZERO));
+    assert_eq!(term.probe_frame_file(&mut tty).unwrap(), Some(true));
+    assert_eq!(tty.pending, b"k");
+}
+
+fn handed_patch(term: &mut Kitty, value: u8) -> crate::kitty::Handed {
+    term.hand_off_payload(crate::kitty::Medium::Temporary, 16, |out| out.fill(value)).unwrap()
+}
+
+#[test]
+fn the_launcher_gets_patches_in_one_file_and_says_when_it_has_read_them() {
+    let (master, slave) = open_pty();
+    let mut term = Kitty::blank(Output::new(Box::new(slave), None), Wrapper::None, None);
+    term.identity = present::Identity::TermuxLauncher { version: (2, 0, 1), fast_core: true };
+    term.answers_device_attributes = true;
+    let sent = |term: &mut Kitty| {
+        term.write_synchronized(b"frame").unwrap();
+        let mut buf = [0u8; 64];
+        let n = (&master).read(&mut buf).unwrap();
+        buf[..n].ends_with(DEVICE_ATTRIBUTES_QUERY)
+    };
+    assert!(!sent(&mut term), "nothing was handed over");
+
+    let first = handed_patch(&mut term, 1);
+    let second = handed_patch(&mut term, 2);
+    assert_eq!((first.medium, first.part), (crate::kitty::Medium::File, Some((0, 16))));
+    assert_eq!((&second.name, second.part), (&first.name, Some((16, 16))));
+    assert_eq!(std::fs::read(&first.name).unwrap(), [[1u8; 16], [2u8; 16]].concat());
+    assert!(sent(&mut term));
+    assert_eq!(handed_patch(&mut term, 3).part, Some((32, 16)), "the first two may not have been read yet");
+    assert!(!sent(&mut term), "one question is out already");
+    term.terminal_caught_up();
+    assert!(sent(&mut term), "the third patch has not been asked about");
+    term.terminal_caught_up();
+    assert_eq!(handed_patch(&mut term, 4).part, Some((0, 16)));
+
+    term.close();
+    assert!(!std::path::Path::new(&first.name).exists());
+}
+
+#[test]
+fn other_terminals_get_a_temporary_file_for_each_patch() {
+    let (_master, slave) = open_pty();
+    let mut term = Kitty::blank(Output::new(Box::new(slave), None), Wrapper::None, None);
+    term.identity = present::Identity::Kitty { version: (0, 48, 0) };
+    term.answers_device_attributes = true;
+    let first = handed_patch(&mut term, 1);
+    let second = handed_patch(&mut term, 2);
+    assert_eq!((first.medium, first.part), (crate::kitty::Medium::Temporary, None));
+    assert_ne!(first.name, second.name);
+    term.close();
+    assert!(!std::path::Path::new(&first.name).exists());
 }

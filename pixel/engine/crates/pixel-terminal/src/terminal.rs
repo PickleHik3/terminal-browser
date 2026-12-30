@@ -235,6 +235,7 @@ pub struct Terminal {
     kitty_keyboard: bool,
     pixel_mouse: bool,
     waits_for_attributes: bool,
+    ignores_attributes: bool,
     startup_answers: Option<StartupAnswers>,
 }
 
@@ -510,6 +511,7 @@ impl Terminal {
             kitty_keyboard: false,
             pixel_mouse: false,
             waits_for_attributes: false,
+            ignores_attributes: false,
             startup_answers: None,
         }
     }
@@ -921,22 +923,24 @@ impl Terminal {
             return Ok(state.colors);
         }
         let mut query = Self::color_queries();
-        if self.waits_for_attributes {
+        let waits_for_attributes = self.waits_for_attributes && !self.ignores_attributes;
+        if waits_for_attributes {
             query.extend_from_slice(DEVICE_ATTRIBUTES_QUERY);
         }
         self.io.out().write_all(&query)?;
         self.io.out().flush()?;
 
         let deadline = Instant::now()
-            + Duration::from_millis(if self.waits_for_attributes { ATTRIBUTES_TIMEOUT_MS } else { 300 });
+            + Duration::from_millis(if waits_for_attributes { ATTRIBUTES_TIMEOUT_MS } else { 300 });
         let mut buf = Vec::new();
         loop {
             let replies = buf.windows(4).filter(|w| w == b"rgb:").count();
-            if replies >= 18 || (self.waits_for_attributes && has_device_attributes(&buf)) {
+            let answered = if waits_for_attributes { has_device_attributes(&buf) } else { replies >= 18 };
+            if answered {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait = if replies > 0 && !self.waits_for_attributes {
+            let wait = if replies > 0 && !waits_for_attributes {
                 remaining.min(Duration::from_millis(60))
             } else {
                 remaining
@@ -989,6 +993,7 @@ impl Terminal {
             has_device_attributes(buf).then(|| (StartupAnswers::parse(buf), 0..buf.len()))
         })?;
         let answered = found.is_some();
+        self.ignores_attributes = !answered;
         let answers = found.unwrap_or_else(|| StartupAnswers::parse(&self.pending[start..]));
         self.pending.truncate(start);
         pixel_core::logging::info(
@@ -1324,6 +1329,10 @@ impl pixel_kitty::Tty for Terminal {
 
     fn cell(&self) -> Option<(u32, u32)> {
         self.cell
+    }
+
+    fn ignores_attributes(&self) -> bool {
+        self.ignores_attributes
     }
 
     fn screen(&self) -> Option<pixel_kitty::Screen> {
@@ -2882,6 +2891,22 @@ mod tty_tests {
     }
 
     #[test]
+    fn a_terminal_that_answers_nothing_is_waited_for_once() {
+        struct Launcher;
+        impl pixel_kitty::Vars for Launcher {
+            fn var(&self, key: &str) -> Option<String> {
+                (key == "TERM_PROGRAM").then(|| "termux-launcher".to_string())
+            }
+        }
+        let (_master, _slave, path) = open_pty();
+        let started = Instant::now();
+        let mut term = Terminal::open(&path, Wrapper::None, true, true).unwrap();
+        pixel_kitty::Kitty::new(&mut term, &Launcher).unwrap();
+        term.query_colors().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(4000), "took {:?}", started.elapsed());
+    }
+
+    #[test]
     fn over_ssh_the_colour_query_ends_at_the_attributes_reply() {
         let (master, _slave, path) = open_pty();
         let mut term = Terminal::open(&path, Wrapper::None, true, false).unwrap();
@@ -2895,6 +2920,24 @@ mod tty_tests {
         let colors = term.query_colors().unwrap();
         assert_eq!(colors.background, Some([0x11, 0x22, 0x33, 0xff]));
         assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn the_colour_query_takes_in_its_own_attributes_reply() {
+        let (mut master, _slave, path) = open_pty();
+        let mut term = Terminal::open(&path, Wrapper::None, true, false).unwrap();
+        term.waits_for_attributes = true;
+        let answering = std::thread::spawn(move || {
+            let colours: String = (0..18).map(|i| format!("\x1b]4;{i};rgb:1111/2222/3333\x1b\\")).collect();
+            master.write_all(colours.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            master.write_all(b"\x1b[?62;4c").unwrap();
+            master
+        });
+        term.query_colors().unwrap();
+        let _master = answering.join().unwrap();
+        let event = term.poll_event(Some(Duration::from_millis(300))).unwrap();
+        assert!(event.is_none(), "{event:?} would pass for the answer to a later question");
     }
 
     #[test]

@@ -22,7 +22,7 @@ mod webview;
 pub(crate) use flash::Flashes;
 pub(crate) use animation::Animation;
 pub(crate) use overlay::Overlay;
-pub(crate) use pacing::{DEVICE_ATTRIBUTES_QUERY, Pacing};
+pub(crate) use pacing::{DEVICE_ATTRIBUTES_QUERY, Pacing, find_device_attributes};
 pub(crate) use patched::Patched;
 
 const IDENTITY_PROBE_TIMEOUT_MS: u64 = 150;
@@ -90,6 +90,18 @@ impl Identity {
 
     pub(crate) fn image_bytes_per_sec(self) -> Option<f32> {
         matches!(self, Identity::Rex).then_some(REX_IMAGE_BYTES_PER_SEC)
+    }
+
+    // The launcher draws an image as wide as its text cells, which are rarely a whole number of
+    // pixels, so every image is stretched a little and on its own.
+    pub(crate) fn stretches_images(self) -> bool {
+        matches!(self, Identity::TermuxLauncher { .. })
+    }
+
+    // The launcher deletes a temporary file on the thread that draws, and a phone's storage can make
+    // each delete wait.
+    pub(crate) fn takes_patches_from_one_file(self) -> bool {
+        matches!(self, Identity::TermuxLauncher { .. })
     }
 
     fn prefers_tiles(self) -> bool {
@@ -371,7 +383,7 @@ impl Kitty {
         if self.wrapper.relayed() {
             return Ok(Identity::Unknown);
         }
-        if waits_for_attributes(env) {
+        if waits_for_attributes(env) && !tty.ignores_attributes() {
             return self.probe_identity_until_attributes(tty, env);
         }
         if let Some(ghostty) = ghostty_from_env(env) {
@@ -459,6 +471,8 @@ impl Kitty {
                 pixel_core::logging::warn("terminal", "the terminal never answered after the last frame, sending the next one anyway");
             }
             out.extend_from_slice(DEVICE_ATTRIBUTES_QUERY);
+        } else if self.patch_file.as_mut().is_some_and(|file| file.ask(std::time::Instant::now())) {
+            out.extend_from_slice(DEVICE_ATTRIBUTES_QUERY);
         }
         if let Some(at) = self.present_at.take() {
             self.ready_at = Some(std::time::Instant::now());
@@ -496,8 +510,8 @@ impl Kitty {
         let len = rect.area() as usize * 4;
         match self.patch_medium() {
             Some(medium) => {
-                let name = pixel_core::profiler::span("kitty.handoff", || self.hand_off_payload(medium, len, fill))?;
-                out.extend_from_slice(&crate::kitty::kitty_transmit_named(transmit, &name, medium, self.wrapper));
+                let handed = pixel_core::profiler::span("kitty.handoff", || self.hand_off_payload(medium, len, fill))?;
+                out.extend_from_slice(&crate::kitty::kitty_transmit_named(transmit, &handed, self.wrapper));
             }
             None => {
                 let mut data = vec![0u8; len];

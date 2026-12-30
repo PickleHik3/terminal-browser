@@ -464,8 +464,8 @@ impl Kitty {
         let len = (size.0 * size.1 * 4) as usize;
         match self.patch_medium() {
             Some(medium) => {
-                let name = pixel_core::profiler::span("kitty.handoff", || self.hand_off_payload(medium, len, fill))?;
-                out.extend_from_slice(&crate::kitty::kitty_transmit_unplaced(id, size.0, size.1, &name, medium, self.wrapper));
+                let handed = pixel_core::profiler::span("kitty.handoff", || self.hand_off_payload(medium, len, fill))?;
+                out.extend_from_slice(&crate::kitty::kitty_transmit_unplaced(id, size.0, size.1, &handed, self.wrapper));
             }
             None => {
                 let mut data = vec![0u8; len];
