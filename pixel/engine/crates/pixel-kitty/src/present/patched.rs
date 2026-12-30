@@ -22,11 +22,17 @@ pub(crate) struct Patched {
     pub(super) ids: super::layer::ImageIds,
     pub(super) last_draw: Option<std::time::Instant>,
     pub(super) last_flatten: Option<std::time::Instant>,
+    // The terminal stretches each image by itself, so along a patch's edge the picture under it can
+    // show through by part of a pixel.
+    pub(crate) stretched: bool,
+    pub(super) last_idle_flatten: Option<std::time::Instant>,
     pub(super) stats: Stats,
 }
 
 const IDLE_FLATTEN_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 const IDLE_FLATTEN_MIN_PATCHES: usize = 64;
+// A blinking caret goes quiet after every blink.
+const STRETCHED_FLATTEN_GAP: std::time::Duration = std::time::Duration::from_secs(3);
 const IDLE_COMPACT_KEEP: usize = 12;
 const IDLE_COMPACT_MAX_UNION_PX: u64 = 400 * 400;
 
@@ -284,8 +290,9 @@ impl Kitty {
                 TERMINAL_IMAGE_BUDGET_BYTES / (1024 * 1024)
             ),
             Flatten::Idle => format!(
-                "no draw for {}ms with {live} patches live (threshold {IDLE_FLATTEN_MIN_PATCHES})",
-                IDLE_FLATTEN_AFTER.as_millis()
+                "no draw for {}ms with {live} patches live (threshold {})",
+                IDLE_FLATTEN_AFTER.as_millis(),
+                if self.patches.stretched { 1 } else { IDLE_FLATTEN_MIN_PATCHES }
             ),
             Flatten::Resize => "the frame size changed".to_string(),
             Flatten::OpaqueShapeChanged => "the opaque areas changed shape, so base and tiles are laid out again".to_string(),
@@ -327,13 +334,13 @@ impl Kitty {
     }
 
     pub fn idle_flatten_at(&self) -> Option<std::time::Instant> {
-        if self.present != super::Presenter::Patched
-            || self.patch_medium().is_none()
-            || self.patches.live.len() <= IDLE_COMPACT_KEEP
-        {
+        let keep = if self.patches.stretched { 0 } else { IDLE_COMPACT_KEEP };
+        if self.present != super::Presenter::Patched || self.patch_medium().is_none() || self.patches.live.len() <= keep {
             return None;
         }
-        self.patches.last_draw.map(|at| at + IDLE_FLATTEN_AFTER)
+        let quiet = self.patches.last_draw? + IDLE_FLATTEN_AFTER;
+        let gap = self.patches.last_idle_flatten.filter(|_| self.patches.stretched).map(|at| at + STRETCHED_FLATTEN_GAP);
+        Some(gap.map_or(quiet, |gap| gap.max(quiet)))
     }
 
     fn compact_idle(&mut self, frame: Frame<'_>) -> io::Result<()> {
@@ -352,15 +359,90 @@ impl Kitty {
 
     pub fn flatten_if_idle(&mut self, frame: Frame<'_>) -> io::Result<()> {
         if self.idle_flatten_at().is_some_and(|at| std::time::Instant::now() >= at) {
-            if self.patches.live.len() >= IDLE_FLATTEN_MIN_PATCHES {
+            if self.patches.stretched || self.patches.live.len() >= IDLE_FLATTEN_MIN_PATCHES {
                 let mut out = Vec::new();
                 self.flatten(frame, Flatten::Idle, &mut out)?;
                 self.write_synchronized(&out)?;
+                self.patches.last_idle_flatten = Some(std::time::Instant::now());
             } else {
                 self.compact_idle(frame)?;
             }
             self.patches.last_draw = Some(std::time::Instant::now());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Presenter;
+    use super::*;
+    use pixel_raster::Canvas;
+    use std::time::{Duration, Instant};
+
+    const WHOLE: Rect = Rect { x: 0, y: 0, w: 64, h: 40 };
+
+    fn kitty(stretched: bool) -> Kitty {
+        let mut kitty = Kitty::blank(crate::Output::new(Box::new(io::sink()), None), crate::wrapper::Wrapper::None, None);
+        kitty.present = Presenter::Patched;
+        kitty.transport = crate::FrameTransport::File;
+        kitty.patches.stretched = stretched;
+        kitty
+    }
+
+    fn draw(kitty: &mut Kitty, canvas: &Canvas, changed: Rect) {
+        let opaque = [OpaqueArea { surface: Some(1), rect: WHOLE }];
+        let frame = Frame { canvas, premultiplied: false, changed: &[changed], repainted: &[], opaque: &opaque, ui_over_surfaces: &[], layer: None, surfaces: None };
+        kitty.draw_patched(frame, &mut Vec::new()).unwrap();
+    }
+
+    fn go_quiet(kitty: &mut Kitty, canvas: &Canvas) {
+        let long_ago = Instant::now().checked_sub(IDLE_FLATTEN_AFTER).unwrap();
+        kitty.patches.last_draw = Some(long_ago);
+        let frame = Frame { canvas, premultiplied: false, changed: &[], repainted: &[], opaque: &[], ui_over_surfaces: &[], layer: None, surfaces: None };
+        kitty.flatten_if_idle(frame).unwrap();
+    }
+
+    fn blink(kitty: &mut Kitty, canvas: &mut Canvas) {
+        let at = ((10 * WHOLE.w + 20) * 4) as usize;
+        canvas.pixels[at] ^= 0xff;
+        draw(kitty, canvas, Rect { x: 20, y: 10, w: 1, h: 1 });
+    }
+
+    #[test]
+    fn a_stretched_patch_brings_the_pixels_around_the_change() {
+        let mut canvas = Canvas::new(WHOLE.w, WHOLE.h);
+        for (stretched, sent) in [(false, Rect { x: 20, y: 10, w: 1, h: 1 }), (true, Rect { x: 19, y: 9, w: 3, h: 3 })] {
+            let mut kitty = kitty(stretched);
+            draw(&mut kitty, &canvas, WHOLE);
+            blink(&mut kitty, &mut canvas);
+            assert_eq!(kitty.patches.live.iter().map(|p| p.rect).collect::<Vec<_>>(), [sent]);
+        }
+    }
+
+    #[test]
+    fn a_quiet_stretched_page_is_sent_whole_but_not_after_every_blink() {
+        let mut canvas = Canvas::new(WHOLE.w, WHOLE.h);
+        let mut kitty = kitty(true);
+        draw(&mut kitty, &canvas, WHOLE);
+        assert_eq!(kitty.idle_flatten_at(), None, "a whole frame has nothing to put right");
+        blink(&mut kitty, &mut canvas);
+        go_quiet(&mut kitty, &canvas);
+        assert!(kitty.patches.live.is_empty(), "the patch gave way to a whole frame");
+        blink(&mut kitty, &mut canvas);
+        go_quiet(&mut kitty, &canvas);
+        assert_eq!(kitty.patches.live.len(), 1, "the next blink waits");
+        let due = kitty.idle_flatten_at().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(2) && due < Instant::now() + Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_page_drawn_one_to_one_keeps_its_few_patches() {
+        let mut canvas = Canvas::new(WHOLE.w, WHOLE.h);
+        let mut kitty = kitty(false);
+        draw(&mut kitty, &canvas, WHOLE);
+        blink(&mut kitty, &mut canvas);
+        go_quiet(&mut kitty, &canvas);
+        assert_eq!(kitty.patches.live.len(), 1);
     }
 }

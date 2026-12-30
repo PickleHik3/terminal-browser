@@ -64,6 +64,27 @@ impl Medium {
     }
 }
 
+/// Where the terminal finds an image's pixels: a file or shared memory, and the part of it that holds
+/// them when it holds more.
+pub(crate) struct Handed {
+    pub(crate) medium: Medium,
+    pub(crate) name: String,
+    pub(crate) part: Option<(usize, usize)>,
+}
+
+impl Handed {
+    pub(crate) fn whole(medium: Medium, name: String) -> Self {
+        Self { medium, name, part: None }
+    }
+
+    fn keys(&self) -> String {
+        match self.part {
+            Some((offset, len)) => format!("t={},S={len},O={offset}", self.medium.key()),
+            None => format!("t={}", self.medium.key()),
+        }
+    }
+}
+
 pub(crate) fn kitty_query_medium(
     image_id: u32,
     name: &str,
@@ -82,8 +103,7 @@ pub(crate) fn kitty_query_medium(
 
 pub(crate) fn kitty_transmit_named(
     transmit: Transmit,
-    name: &str,
-    medium: Medium,
+    pixels: &Handed,
     wrapper: Wrapper,
 ) -> Vec<u8> {
     let Transmit {
@@ -92,21 +112,21 @@ pub(crate) fn kitty_transmit_named(
         height,
         ..
     } = transmit;
-    let payload = BASE64.encode(name);
+    let payload = BASE64.encode(&pixels.name);
     let keys = transmit.keys();
-    let t = medium.key();
+    let from = pixels.keys();
     let seq = format!(
-        "\x1b_Ga=T,f=32,s={width},v={height},t={t},i={image_id},{keys},q=2;{payload}\x1b\\"
+        "\x1b_Ga=T,f=32,s={width},v={height},{from},i={image_id},{keys},q=2;{payload}\x1b\\"
     );
     let mut out = Vec::new();
     emit(&mut out, seq.as_bytes(), wrapper);
     out
 }
 
-pub(crate) fn kitty_transmit_unplaced(image_id: u32, width: u32, height: u32, name: &str, medium: Medium, wrapper: Wrapper) -> Vec<u8> {
-    let payload = BASE64.encode(name);
-    let t = medium.key();
-    let seq = format!("\x1b_Ga=t,f=32,s={width},v={height},t={t},i={image_id},q=2;{payload}\x1b\\");
+pub(crate) fn kitty_transmit_unplaced(image_id: u32, width: u32, height: u32, pixels: &Handed, wrapper: Wrapper) -> Vec<u8> {
+    let payload = BASE64.encode(&pixels.name);
+    let from = pixels.keys();
+    let seq = format!("\x1b_Ga=t,f=32,s={width},v={height},{from},i={image_id},q=2;{payload}\x1b\\");
     let mut out = Vec::new();
     emit(&mut out, seq.as_bytes(), wrapper);
     out
@@ -219,10 +239,9 @@ pub(crate) fn kitty_frame_edit_inline(edit: FrameEdit, rgba: &[u8], wrapper: Wra
     transmit_inline(&format!("{},o=z,t=d,q=2", edit.keys()), rgba, wrapper)
 }
 
-pub(crate) fn kitty_frame_edit_named(edit: FrameEdit, name: &str, medium: Medium, wrapper: Wrapper) -> Vec<u8> {
-    let payload = BASE64.encode(name);
-    let t = medium.key();
-    let seq = format!("\x1b_G{},t={t},q=2;{payload}\x1b\\", edit.keys());
+pub(crate) fn kitty_frame_edit_named(edit: FrameEdit, pixels: &Handed, wrapper: Wrapper) -> Vec<u8> {
+    let payload = BASE64.encode(&pixels.name);
+    let seq = format!("\x1b_G{},{},q=2;{payload}\x1b\\", edit.keys(), pixels.keys());
     let mut out = Vec::new();
     emit(&mut out, seq.as_bytes(), wrapper);
     out
@@ -415,8 +434,7 @@ mod tests {
                 placement: Placement::Cursor { z: 7, offset: (0, 0) },
                 transient: true,
             },
-            "/px-1-0-p3",
-            Medium::Shared,
+            &Handed::whole(Medium::Shared, "/px-1-0-p3".into()),
             Wrapper::None,
         );
         let text = String::from_utf8(out).unwrap();

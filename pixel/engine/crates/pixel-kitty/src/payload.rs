@@ -1,6 +1,7 @@
 use std::io;
 use std::time::{Duration, Instant};
 
+use crate::kitty::Handed;
 use crate::{FrameTransport, Kitty, fill_shm, open_shm, unlink_shm};
 
 const HANDOFF_STALE_AFTER: Duration = Duration::from_secs(3);
@@ -130,26 +131,44 @@ impl Kitty {
         medium: crate::kitty::Medium,
         len: usize,
         fill: impl FnOnce(&mut [u8]),
-    ) -> io::Result<String> {
+    ) -> io::Result<Handed> {
         match medium {
-            crate::kitty::Medium::Shared => self.hand_off_shm_with(len, fill),
+            crate::kitty::Medium::Shared => Ok(Handed::whole(medium, self.hand_off_shm_with(len, fill)?)),
             crate::kitty::Medium::File | crate::kitty::Medium::Temporary => {
                 let mut data = vec![0u8; len];
                 fill(&mut data);
-                self.hand_off_temp_file(&data)
+                match self.hand_off_in_patch_file(&data)? {
+                    Some(handed) => Ok(handed),
+                    None => Ok(Handed::whole(medium, self.hand_off_temp_file(&data)?)),
+                }
             }
         }
+    }
+
+    fn hand_off_in_patch_file(&mut self, data: &[u8]) -> io::Result<Option<Handed>> {
+        if !(self.identity.takes_patches_from_one_file() && self.answers_device_attributes) {
+            return Ok(None);
+        }
+        if self.patch_file.is_none() {
+            let path = self.temp_payload_path(0);
+            self.patch_file = Some(crate::patch_file::PatchFile::create(path)?);
+        }
+        let Some(file) = &mut self.patch_file else { return Ok(None) };
+        let Some(offset) = file.put(data)? else { return Ok(None) };
+        self.payload_bytes += data.len();
+        let name = file.path().to_string_lossy().into_owned();
+        Ok(Some(Handed { medium: crate::kitty::Medium::File, name, part: Some((offset, data.len())) }))
     }
 
     pub(crate) fn has_ready_payload(&self, medium: crate::kitty::Medium, len: usize) -> bool {
         medium != crate::kitty::Medium::Shared || self.shm_pool.as_ref().is_some_and(|pool| pool.has_ready(len))
     }
 
-    pub(crate) fn hand_off_frame(&mut self, pixels: &[u8]) -> io::Result<Option<(crate::kitty::Medium, String)>> {
+    pub(crate) fn hand_off_frame(&mut self, pixels: &[u8]) -> io::Result<Option<Handed>> {
         Ok(match self.transport {
             FrameTransport::Inline | FrameTransport::Host => None,
-            FrameTransport::Shared => Some((crate::kitty::Medium::Shared, self.hand_off_shm(pixels)?)),
-            FrameTransport::File => Some((crate::kitty::Medium::File, self.write_frame_file(pixels)?)),
+            FrameTransport::Shared => Some(Handed::whole(crate::kitty::Medium::Shared, self.hand_off_shm(pixels)?)),
+            FrameTransport::File => Some(Handed::whole(crate::kitty::Medium::File, self.write_frame_file(pixels)?)),
         })
     }
 

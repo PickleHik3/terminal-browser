@@ -7,6 +7,7 @@ mod herdr;
 mod host;
 mod kitty;
 pub mod native;
+mod patch_file;
 mod payload;
 mod present;
 mod shm_pool;
@@ -36,6 +37,10 @@ pub trait Tty {
     fn wrapper(&self) -> Wrapper;
     fn cell(&self) -> Option<(u32, u32)>;
     fn screen(&self) -> Option<Screen>;
+    // A device attributes query already went unanswered, so waiting for the next answer is pointless.
+    fn ignores_attributes(&self) -> bool {
+        false
+    }
 }
 
 pub trait Vars {
@@ -91,6 +96,7 @@ pub struct Kitty {
     frame_files: Vec<FrameFile>,
     frame_seq: u64,
     payloads: Payloads,
+    patch_file: Option<patch_file::PatchFile>,
     wrapper: Wrapper,
     image_id: u32,
     placeholders: Option<(u32, u32)>,
@@ -169,6 +175,7 @@ impl Kitty {
                 kitty.launcher = present::in_termux_launcher(env);
                 kitty.transport = kitty.probe_transport(tty, env)?;
                 kitty.identity = kitty.probe_identity(tty, env)?;
+                kitty.patches.stretched = kitty.identity.stretches_images();
                 kitty.present = kitty.choose_present(tty, env)?;
                 kitty.choose_pacing(env);
             }
@@ -201,6 +208,7 @@ impl Kitty {
             placed_grid: None,
             identity: Identity::Unknown,
             answers_device_attributes: false,
+            patch_file: None,
             pacing: present::Pacing::default(),
             present: Presenter::Full,
             patches: present::Patched::default(),
@@ -266,6 +274,7 @@ impl Kitty {
             return;
         }
         self.payloads.remove_all();
+        self.patch_file = None;
         let delete = crate::kitty::kitty_delete(self.image_id, self.wrapper);
         let _ = self.io.out().write_all(&delete);
         let _ = self.io.out().flush();
@@ -347,14 +356,36 @@ impl Kitty {
         Ok(())
     }
 
-    fn frame_probe_ms(&self) -> u64 {
-        if self.launcher {
-            present::ATTRIBUTES_TIMEOUT_MS
-        } else if self.relayed_replies {
-            RELAYED_PROBE_TIMEOUT_MS
-        } else {
-            FRAME_PROBE_TIMEOUT_MS
+    fn ask_medium(&mut self, tty: &mut dyn Tty, query: &[u8], needle: &[u8]) -> io::Result<Option<bool>> {
+        self.io.out().write_all(query)?;
+        if !self.launcher || tty.ignores_attributes() {
+            self.io.out().flush()?;
+            let wait = if self.relayed_replies { RELAYED_PROBE_TIMEOUT_MS } else { FRAME_PROBE_TIMEOUT_MS };
+            return ask(tty, wait, true, |buf| parse_probe_reply(buf, needle));
         }
+        self.io.out().write_all(present::DEVICE_ATTRIBUTES_QUERY)?;
+        self.io.out().flush()?;
+        let asked = Instant::now();
+        let mut answer = None;
+        let attributes_came = tty.read_reply(present::ATTRIBUTES_TIMEOUT_MS, true, &mut |buf| {
+            let reply = parse_probe_reply(buf, needle);
+            answer = reply.as_ref().map(|(ok, _)| *ok);
+            let attributes = present::find_device_attributes(buf)?;
+            Some(match reply {
+                // One range can be taken out of the input. Keys typed between the two answers stay,
+                // and the input reader knows the attributes answer.
+                Some((_, reply)) if reply.end == attributes.start => reply.start..attributes.end,
+                Some((_, reply)) => reply,
+                None => attributes,
+            })
+        })?;
+        if answer.is_some() || !attributes_came {
+            return Ok(answer);
+        }
+        // The launcher answers in order, so it is a multiplexer that dropped the graphics query, or
+        // answered the attributes itself and has yet to pass the other answer on.
+        let left = Duration::from_millis(FRAME_PROBE_TIMEOUT_MS).saturating_sub(asked.elapsed());
+        ask(tty, left.as_millis() as u64, true, |buf| parse_probe_reply(buf, needle))
     }
 
     fn probe_frame_file(&mut self, tty: &mut dyn Tty) -> io::Result<Option<bool>> {
@@ -363,18 +394,15 @@ impl Kitty {
             return Ok(Some(false));
         }
         let name = path.to_string_lossy().into_owned();
-        self.io.out().write_all(&crate::kitty::kitty_query_medium(
+        let query = crate::kitty::kitty_query_medium(
             FILE_PROBE_ID,
             &name,
             crate::kitty::Medium::File,
             1,
             1,
             self.wrapper,
-        ))?;
-        self.io.out().flush()?;
-        let reply = ask(tty, self.frame_probe_ms(), true, |buf| {
-            parse_probe_reply(buf, b"Gi=300;")
-        })?;
+        );
+        let reply = self.ask_medium(tty, &query, b"Gi=300;")?;
         let _ = std::fs::remove_file(&path);
         Ok(reply)
     }
@@ -384,18 +412,15 @@ impl Kitty {
         if write_shm(&name, &[0, 0, 0, 255]).is_err() {
             return Ok(Some(false));
         }
-        self.io.out().write_all(&crate::kitty::kitty_query_medium(
+        let query = crate::kitty::kitty_query_medium(
             SHM_PROBE_ID,
             &name,
             crate::kitty::Medium::Shared,
             1,
             1,
             self.wrapper,
-        ))?;
-        self.io.out().flush()?;
-        let reply = ask(tty, self.frame_probe_ms(), true, |buf| {
-            parse_probe_reply(buf, b"Gi=299;")
-        })?;
+        );
+        let reply = self.ask_medium(tty, &query, b"Gi=299;")?;
         unlink_shm(&name);
         Ok(reply)
     }
@@ -459,6 +484,9 @@ impl Kitty {
 
     pub fn terminal_caught_up(&mut self) {
         self.pacing.answered();
+        if let Some(file) = &mut self.patch_file {
+            file.answered();
+        }
     }
 
     pub fn present_at(&mut self, at: Option<Instant>) {
@@ -604,8 +632,8 @@ impl Kitty {
         }
         let transmit = self.transmit(canvas, placement);
         match self.hand_off_frame(&canvas.pixels)? {
-            Some((medium, name)) => {
-                frame.extend_from_slice(&crate::kitty::kitty_transmit_named(transmit, &name, medium, Wrapper::None));
+            Some(handed) => {
+                frame.extend_from_slice(&crate::kitty::kitty_transmit_named(transmit, &handed, Wrapper::None));
             }
             None => frame.extend_from_slice(&crate::kitty::kitty_transmit_placed(transmit, &canvas.pixels, Wrapper::None)),
         }

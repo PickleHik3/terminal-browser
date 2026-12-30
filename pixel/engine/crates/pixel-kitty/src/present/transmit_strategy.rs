@@ -67,9 +67,14 @@ pub(crate) fn choose_transmit_strategy(state: &Patched, frame: (u32, u32), damag
     }
     merge::merge_rects(&mut rects, IMAGE_OVERHEAD_PX, MAX_PATCHES);
     let opaque = state.opaque_rects();
+    let edge = u32::from(state.stretched);
     let rects: Vec<Rect> = rects
         .iter()
-        .flat_map(|r| opaque.iter().map(move |area| intersect(*r, *area)))
+        .map(|r| {
+            let (x, y) = (r.x.saturating_sub(edge), r.y.saturating_sub(edge));
+            Rect { x, y, w: r.x + r.w + edge - x, h: r.y + r.h + edge - y }
+        })
+        .flat_map(|r| opaque.iter().map(move |area| intersect(r, *area)))
         .filter(|r| !r.is_empty())
         .collect();
     let frame_area = u64::from(frame.0) * u64::from(frame.1);
