@@ -541,10 +541,27 @@ function takeSizeFlag(args: string[]): number | null {
 
 
 
+const PROFILE_ENV = [
+  "TERMINAL_BROWSER_APPDATA",
+  "TERMINAL_BROWSER_CONFIG_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_RUNTIME_DIR",
+];
+
+// A new pane has the terminal's environment, not ours, and would look in the usual profile.
+function inThisProfile(command: string[]): string[] {
+  if (!process.env.TERMINAL_BROWSER_APPDATA) return command;
+  const set = PROFILE_ENV.filter((name) => process.env[name]).map((name) => `${name}=${process.env[name]}`);
+  return ["env", ...set, ...command];
+}
+
 async function splitWith(terminal: Terminal, direction: Direction, command: string[], size: number | null): Promise<void> {
   const from = await terminal.getCurrentPane?.({ tty: ownTtyPath() ?? callerTty().path, cwd: process.cwd() });
   if (!from) fail(`could not work out which ${terminal.name} pane you are in`);
-  await terminal.split!({ from, direction, command, size, tty: ownTtyPath() ?? callerTty().path });
+  await terminal.split!({ from, direction, command: inThisProfile(command), size, tty: ownTtyPath() ?? callerTty().path });
 }
 
 async function launchInSplit(
