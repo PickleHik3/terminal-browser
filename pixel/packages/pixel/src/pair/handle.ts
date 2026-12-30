@@ -63,6 +63,16 @@ function drained(socket: net.Socket): Promise<boolean> {
   });
 }
 
+// /tmp keeps a socket's path short; Android's is closed to apps, and Termux has its own.
+function socketRoot(): string {
+  try {
+    fs.accessSync("/tmp", fs.constants.W_OK | fs.constants.X_OK);
+    return "/tmp";
+  } catch {
+    return os.tmpdir();
+  }
+}
+
 export function handleLocalRendering(options: HandleLocalRenderingOptions): HandledRendering {
   const wire = new Wire(options.send);
   const log = options.log ?? (() => {});
@@ -105,7 +115,7 @@ export function handleLocalRendering(options: HandleLocalRenderingOptions): Hand
   });
 
   const start = async (h: Hello) => {
-    dir = fs.mkdtempSync(path.join("/tmp", "pixel-pair-"));
+    dir = fs.mkdtempSync(path.join(socketRoot(), "pixel-pair-"));
     fs.chmodSync(dir, 0o700);
     const socketPath = path.join(dir, "terminal.sock");
     const begun = Date.now();
