@@ -309,6 +309,7 @@ interface DaemonReply {
   event?: string;
   code?: number;
   sessions?: number;
+  pid?: number;
 }
 
 function nextReply(socket: net.Socket, onLine: (reply: DaemonReply) => void): void {
@@ -362,6 +363,13 @@ async function openSession(
     });
   let socket = await daemonSocket();
   let reply = await ask(socket, browserBuildStamp());
+  if (reply.ok === false && reply.error === "leaving" && reply.pid) {
+    // It holds the profile until its process is gone, and a daemon beside it would take an empty one.
+    socket.destroy();
+    await gone(reply.pid, DAEMON_EXIT_LIMIT_MS);
+    socket = await daemonSocket();
+    reply = await ask(socket, browserBuildStamp());
+  }
   if (reply.ok === false && reply.error === "stale") {
     socket.destroy();
     await sleep(700);
@@ -391,6 +399,9 @@ async function daemonPid(): Promise<number | null> {
   return null;
 }
 
+// It gives the agents' helpers 3 s to stop.
+const DAEMON_EXIT_LIMIT_MS = 6000;
+
 async function gone(pid: number, within: number): Promise<boolean> {
   const deadline = Date.now() + within;
   while (Date.now() < deadline) {
@@ -399,7 +410,7 @@ async function gone(pid: number, within: number): Promise<boolean> {
     } catch {
       return true;
     }
-    await sleep(100);
+    await sleep(50);
   }
   return false;
 }
@@ -432,6 +443,7 @@ async function shutdownDaemon(): Promise<number> {
     if (pid === null) fail("the daemon did not answer and no browser names its process");
     return kill(pid, "it did not answer");
   }
+  if (answer.pid && !(await gone(answer.pid, DAEMON_EXIT_LIMIT_MS))) return kill(answer.pid, "it did not exit");
   const browsers = answer.sessions ?? 0;
   process.stdout.write(
     browsers === 0 ? "daemon stopped\n" : `daemon stopped, with ${browsers} open\n`,

@@ -75,7 +75,9 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
     void stopAgentBrowser(sessionKey);
   };
 
+  let leaving = false;
   const exitAfterAgents = (code: number, delay: number) => {
+    leaving = true;
     if (sessions.size === 0) pruneSessions();
     void stopAllAgentBrowsers().finally(() => setTimeout(() => quit(code), delay));
   };
@@ -117,6 +119,11 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
           continue;
         }
         if (message.cmd === "open" && !session) {
+          if (leaving) {
+            reply({ ok: false, error: "leaving", pid: process.pid });
+            connection.end();
+            return;
+          }
           if (message.build && message.build !== build) {
             reply({ ok: false, error: "stale" });
             connection.end();
@@ -202,7 +209,7 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
           viewed?.detach();
           session?.close(0, { terminalClosed: message.terminalClosed === true });
         } else if (message.cmd === "shutdown") {
-          reply({ ok: true, sessions: sessions.size });
+          reply({ ok: true, sessions: sessions.size, pid: process.pid });
           connection.end();
           exitAfterAgents(0, 50);
         }
