@@ -39,7 +39,7 @@ function prompt(contents, message, defaultText) {
   return new Promise((resolve) => {
     const event = {
       sender: contents,
-      senderFrame: { origin: "https://example.com" },
+      senderFrame: { origin: "https://example.com", osProcessId: 11 },
       set returnValue(value) {
         resolve(value);
       },
@@ -59,7 +59,7 @@ test("confirm goes to the handler instead of electron's native message box", asy
   const contents = fakeContents();
   dialogs.watch(contents);
   const answer = await runDialog(contents, {
-    frame: { origin: "https://embedded.example.org" },
+    frame: { origin: "https://embedded.example.org", osProcessId: 12 },
     dialogType: "confirm",
     messageText: "Delete everything?",
     defaultPromptText: "",
@@ -69,6 +69,7 @@ test("confirm goes to the handler instead of electron's native message box", asy
   assert.equal(seen[0].message, "Delete everything?");
   assert.equal(seen[0].origin, "https://embedded.example.org");
   assert.equal(seen[0].embedder, "https://example.com");
+  assert.equal(seen[0].process, 12);
 });
 
 test("prompt answers with the typed text, or null when cancelled", async () => {

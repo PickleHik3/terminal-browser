@@ -43,6 +43,10 @@ export class TabDialogs {
     return { id: dialog.id, type, source: sourceOf(dialog.request), message, text: dialog.text, reload };
   }
 
+  asked(tabId: number): Pick<DialogRequest, "type" | "message" | "process"> | null {
+    return this.current(tabId)?.request ?? null;
+  }
+
   type(tabId: number, text: string) {
     const dialog = this.current(tabId);
     if (dialog) dialog.text = text;

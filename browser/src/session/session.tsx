@@ -712,10 +712,10 @@ class Session {
   // A page runs on while its person is asked whether to leave it
   private asking(): AskingPage[] {
     return this.tabs.all().flatMap((tab) => {
-      const question = this.dialogs.view(tab.id);
+      const question = this.dialogs.asked(tab.id);
       if (!question || question.type === "beforeunload") return [];
-      const { type, message } = question;
-      return [{ browser: this.ctx.key, tab: tab.id, type, message, process: processOf(tab) }];
+      const { type, message, process } = question;
+      return [{ browser: this.ctx.key, tab: tab.id, type, message, process: process ?? processOf(tab) }];
     });
   }
 

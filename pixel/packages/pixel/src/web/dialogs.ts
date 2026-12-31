@@ -12,6 +12,8 @@ export interface DialogRequest {
   defaultText: string;
   origin: string;
   embedder: string;
+  // The process of the frame that asks. It stands still until the answer; the rest of the page may run on.
+  process: number | null;
   reload: boolean;
   signal: AbortSignal;
 }
@@ -24,6 +26,7 @@ export interface DialogAnswer {
 export type DialogHandler = (request: DialogRequest) => Promise<DialogAnswer>;
 
 export type DialogQuestion = Pick<DialogRequest, "type" | "message" | "defaultText" | "origin"> & {
+  process?: number;
   reload?: boolean;
 };
 
@@ -68,7 +71,7 @@ export function enablePagePrompts(target: Session): void {
 }
 
 interface RunDialogInfo {
-  frame: { origin: string } | null;
+  frame: { origin: string; osProcessId: number } | null;
   dialogType: "alert" | "confirm" | "prompt";
   messageText: string;
   defaultPromptText: string;
@@ -91,6 +94,7 @@ export class PageDialogs {
         message: info.messageText,
         defaultText: info.defaultPromptText,
         origin: info.frame?.origin ?? "",
+        process: info.frame?.osProcessId,
       }).then((answer) => {
         if (!contents.isDestroyed()) callback(answer.accepted, answer.text ?? "");
       });
@@ -106,6 +110,7 @@ export class PageDialogs {
         message,
         defaultText,
         origin: event.senderFrame?.origin ?? "",
+        process: event.senderFrame?.osProcessId,
       }).then((answer) => {
         if (!contents.isDestroyed()) event.returnValue = answer.accepted ? (answer.text ?? "") : null;
       });
@@ -136,6 +141,7 @@ export class PageDialogs {
         defaultText: question.defaultText,
         origin: question.origin,
         embedder: originOf(contents.getURL()),
+        process: question.process ?? null,
         reload: question.reload ?? false,
         signal: cancel.signal,
       }).then(answer, () => answer({ accepted: false }));
