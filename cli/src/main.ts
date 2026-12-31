@@ -407,8 +407,8 @@ async function gone(pid: number, within: number): Promise<boolean> {
   while (Date.now() < deadline) {
     try {
       process.kill(pid, 0);
-    } catch {
-      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
     }
     await sleep(50);
   }
