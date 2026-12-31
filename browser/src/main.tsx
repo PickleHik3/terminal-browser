@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 
 import { app, screen } from "electron";
@@ -10,7 +11,8 @@ import { Telemetry } from "./telemetry";
 import type { CrashSource } from "./telemetry";
 import { appLog } from "@zenbu-labs/pixel";
 import { quit } from "./quit";
-import { claimProfile } from "./profile";
+import { removeLeftoverFrames } from "./leftovers";
+import { alive, claimProfile } from "./profile";
 import { registerScheme } from "./pages/scheme";
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
@@ -33,6 +35,7 @@ app.commandLine.appendSwitch("enable-logging", "file");
 app.commandLine.appendSwitch("log-file", path.join(LOGS_DIR, "chromium.log"));
 app.setName("terminal-browser");
 claimProfile();
+removeLeftoverFrames(os.tmpdir(), alive);
 registerScheme();
 
 const CRASH_REPORT_EXIT_DEADLINE_MS = 2000;
